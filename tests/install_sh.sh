@@ -174,6 +174,33 @@ run "$t" "$NO_CARGO" Linux x86_64 "$OTHER" sh -c 'sh <install.sh'
 expect_error "$t" "cannot download"
 INBAND_BASE_URL="file://$REL"
 
+t="plain http is refused"
+INBAND_BASE_URL="http://127.0.0.1:9/release"
+run "$t" "$NO_CARGO" Linux x86_64 "$OTHER" sh -c 'sh <install.sh'
+expect_error "$t" "cannot download"
+grep -qiE 'protocol.*(disabled|not supported)' "$WORK/out" || { fail "$t: curl tried it"; cat "$WORK/out" >&2; }
+INBAND_BASE_URL="file://$REL"
+
+t="a script that is cut runs nothing"
+lines=$(wc -l <"$SCRIPT")
+head -n "$((lines - 1))" "$SCRIPT" >"$OTHER/cut.sh"
+run "$t" "$NO_CARGO" Linux x86_64 "$OTHER" sh -c 'sh <cut.sh'
+expect_ok "$t"
+[ ! -s "$LOG" ] || fail "$t: inband ran"
+
+t="a binary that cannot run"
+mkdir "$WORK/broken"
+printf '#!/nowhere/sh\n' >"$WORK/broken/inband"
+chmod +x "$WORK/broken/inband"
+tar -czf "$WORK/broken/inband-x86_64-linux.tar.gz" -C "$WORK/broken" inband
+(cd "$WORK/broken" && if command -v sha256sum >/dev/null 2>&1; then
+  sha256sum inband-x86_64-linux.tar.gz
+else shasum -a 256 inband-x86_64-linux.tar.gz; fi >SHA256SUMS)
+INBAND_BASE_URL="file://$WORK/broken"
+run "$t" "$NO_CARGO" Linux x86_64 "$OTHER" sh -c 'sh <install.sh'
+expect_error "$t" "set TMPDIR"
+INBAND_BASE_URL="file://$REL"
+
 if [ "$FAILS" -ne 0 ]; then
   echo "$FAILS failure(s)" >&2
   exit 1
