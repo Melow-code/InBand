@@ -63,8 +63,9 @@ pub fn process_info(id: u32) -> Option<ProcessInfo> {
         .filter_map(|variable| variable.split_once('='))
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect();
-    // An empty environment is one that the system did not let this user read.
-    if args.is_empty() || env.is_empty() {
+    // An empty environment is one that the system did not let this user read. During the start of a
+    // program, Linux gives its new environment and a command line that is still empty.
+    if args.first().is_none_or(String::is_empty) || env.is_empty() {
         return None;
     }
     imp::complete_env(&mut env);
