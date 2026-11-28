@@ -4,7 +4,7 @@
 # else the static binary of the latest release is downloaded and its SHA-256 checked.
 set -eu
 
-REPO="ruipedro-pinheiro/InBand"
+REPO="Melow-code/InBand"
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 usage() {

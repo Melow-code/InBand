@@ -1,0 +1,6 @@
+# Each ignored advisory needs a reason. Remove it when the reason goes away.
+
+[advisories]
+# chrono is unmaintained and has no fixed version. rmcp, the MCP library,
+# depends on it, and its latest version still does.
+ignore = ["RUSTSEC-2026-0543"]

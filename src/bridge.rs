@@ -22,7 +22,7 @@ use tokio::sync::broadcast;
 use crate::auth::{AuthInfo, agent_matches_pattern};
 use crate::codex_session::{self, CODEX_FAMILY, CodexSessionError};
 use crate::config::{BridgeConfig, WakeTarget, is_agent_name};
-use crate::db::{iso, iso_now};
+use crate::db::{iso, iso_now, parse_iso};
 use crate::opencode_session;
 use crate::protocol::Role;
 use crate::sanitize::{contains_token, sanitize};
@@ -1522,7 +1522,7 @@ impl Bridge {
             let waiting_now = lock(&self.listeners).waits.contains_key(&name);
             let idle_seconds = last_seen
                 .as_deref()
-                .and_then(|seen| humantime::parse_rfc3339(seen).ok())
+                .and_then(parse_iso)
                 .and_then(|seen| now.duration_since(seen).ok())
                 .map(|idle| idle.as_secs());
             let connected = if presence == "online"

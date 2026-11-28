@@ -187,7 +187,7 @@ mod tests {
         for file in dirs.managed_files() {
             write(&file, &file.text);
         }
-        assert!(dirs.changed_files().is_empty());
+        assert_eq!(dirs.changed_files(), [] as [PathBuf; 0]);
 
         let lead = dirs.claude_command("lead");
         let original = std::fs::read_to_string(&lead).unwrap();
