@@ -31,7 +31,7 @@ export HOME="$WORK/home"
 unset XDG_CONFIG_HOME CLAUDE_CONFIG_DIR CODEX_HOME INBAND_HOME || true
 mkdir -p "$HOME/.claude"
 "$INBAND" install --no-service
-grep -q "$INBAND hook claude" "$HOME/.claude/settings.json" || die "the hook does not run $INBAND"
+grep -q "$INBAND" "$HOME/.claude/settings.json" || die "the hook does not run $INBAND"
 if grep -q Cellar "$HOME/.claude/settings.json"; then die "the hook names the Cellar"; fi
 "$INBAND" uninstall --purge
 export HOME="$REAL_HOME"

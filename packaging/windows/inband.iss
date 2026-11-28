@@ -292,9 +292,10 @@ begin
   begin
     if RunInband(Params, Report) then
     begin
-      if Removed(Binary) and Removed(OldBinary) then
+      { The binary is the last to go: another try needs it. }
+      if Removed(OldBinary) and Removed(Binary) then
         Exit;
-      Report := 'inband.exe is in use. Close your agents (Claude Code, Codex, OpenCode).';
+      Report := 'InBand is in use. Close your agents (Claude Code, Codex, OpenCode).';
       Log(Report);
     end;
     if SuppressibleMsgBox('InBand is not removed yet.' + #13#10#13#10 + Report, mbError,

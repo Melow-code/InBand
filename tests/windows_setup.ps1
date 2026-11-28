@@ -43,6 +43,24 @@ function Invoke-Uninstall($arguments, $name, $expectGone) {
   for ($i = 0; $i -lt 60 -and $expectGone -and (Test-Path $app); $i++) { Start-Sleep 1 }
   $code
 }
+function Start-Shim {
+  $info = [Diagnostics.ProcessStartInfo]::new($bin, 'shim --codex')
+  $info.UseShellExecute = $false
+  $info.RedirectStandardInput = $true
+  $process = [Diagnostics.Process]::Start($info)
+  Start-Sleep 2
+  if ($process.HasExited) { Fail 'the shim does not run' }
+  $process
+}
+# An uninstall while the shim runs fails, and another try stays possible.
+function Assert-Blocked($arguments, $name) {
+  if ((Invoke-Uninstall $arguments $name $false) -eq 0) { Fail 'the binary was in use' }
+  Start-Sleep 5
+  if (-not (Get-Entry)) { Fail 'the entry in the Apps list is gone' }
+  if (-not (Test-Path $bin)) { Fail 'the binary is gone' }
+  $shim.Kill()
+  $shim.WaitForExit()
+}
 
 # The files of the user, before InBand.
 $claude = Join-Path $env:USERPROFILE '.claude\settings.json'
@@ -87,12 +105,7 @@ Assert-Daemon
 $tokens = Get-Content -Raw (Join-Path $data 'tokens.env')
 
 '== Upgrade while a shim runs'
-$info = [Diagnostics.ProcessStartInfo]::new($bin, 'shim --codex')
-$info.UseShellExecute = $false
-$info.RedirectStandardInput = $true
-$shim = [Diagnostics.Process]::Start($info)
-Start-Sleep 2
-if ($shim.HasExited) { Fail 'the shim does not run' }
+$shim = Start-Shim
 if ((Invoke-Program $Setup $silent 'upgrade') -ne 0) { Fail 'the upgrade failed' }
 if ($shim.HasExited) { Fail 'the upgrade stopped the shim' }
 if (-not (Test-Path (Join-Path $app 'inband.old'))) { Fail 'the shim does not keep the old binary' }
@@ -104,12 +117,8 @@ Assert-Daemon
 if ((Invoke-Program $Setup $silent 'blocked-upgrade') -eq 0) { Fail 'the old binary was in use' }
 if (-not (Test-Path $bin)) { Fail 'the binary is gone' }
 
-'== Uninstall while the shim runs: a failure, and the entry stays for another try'
-if ((Invoke-Uninstall @() 'blocked-uninstall' $false) -eq 0) { Fail 'the binary was in use' }
-Start-Sleep 5
-if (-not (Get-Entry)) { Fail 'the entry in the Apps list is gone' }
-$shim.Kill()
-$shim.WaitForExit()
+'== Uninstall while the shim runs the old binary'
+Assert-Blocked @() 'blocked-uninstall'
 
 '== Uninstall, the data stays'
 if ((Invoke-Uninstall @() 'uninstall' $true) -ne 0) { Fail 'the uninstall failed' }
@@ -120,8 +129,18 @@ if ((Get-Content -Raw (Join-Path $data 'tokens.env')) -cne $tokens) { Fail 'the 
 if ((Invoke-Program $Setup $silent 'reinstall') -ne 0) { Fail 'the setup failed' }
 Assert-Daemon
 if ((Get-Content -Raw (Join-Path $data 'tokens.env')) -cne $tokens) { Fail 'the tokens changed' }
+$shim = Start-Shim
+Assert-Blocked @('/PURGE=1') 'blocked-purge'
 if ((Invoke-Uninstall @('/PURGE=1') 'purge' $true) -ne 0) { Fail 'the uninstall failed' }
 Assert-Clean
 if (Test-Path $data) { Get-ChildItem $data | Out-Host; Fail "$data stays" }
+
+'== A failed step: the setup says so, and the uninstall still works'
+[IO.File]::WriteAllText($claude, '{')
+if ((Invoke-Program $Setup $silent 'failed-step') -ne 10) { Fail 'not the exit code 10' }
+[IO.File]::WriteAllText($claude, $before[$claude])
+if ((Invoke-Uninstall @('/PURGE=1') 'last-uninstall' $true) -ne 0) { Fail 'the uninstall failed' }
+Assert-Clean
+if (Test-Path $data) { Fail "$data stays" }
 Remove-Item -Recurse $logs
 'setup: OK'
