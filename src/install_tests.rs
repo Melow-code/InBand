@@ -607,6 +607,11 @@ fn a_failed_service_step_is_a_failure_of_the_install() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A path or a text with the same separators on each system.
+fn slashes(text: &str) -> String {
+    text.replace('\\', "/")
+}
+
 #[test]
 fn a_command_of_the_user_that_names_inband_stays() {
     let home = home("user-commands");
@@ -632,17 +637,17 @@ fn a_command_of_the_user_that_names_inband_stays() {
         write(&home.join(path), text);
     }
     let report = install(&options(&home, false), &FakeRunner::new(&[])).unwrap();
-    let lines = report.lines.join("\n");
+    let lines = slashes(&report.lines.join("\n"));
     for (path, text) in mine {
         let path = home.join(path);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-        let path = path.display().to_string();
+        let path = slashes(&path.display().to_string());
         assert!(
             lines.contains(&format!("{path} is yours, left untouched")),
             "{lines}"
         );
         assert!(
-            report.todo.iter().any(|item| item.contains(&path)),
+            report.todo.iter().any(|item| slashes(item).contains(&path)),
             "{path}: {:#?}",
             report.todo
         );
@@ -782,7 +787,7 @@ fn a_bak_file_of_the_user_is_not_overwritten() {
     // Not text: the user can put any file there.
     std::fs::write(with(&files[0], ".inband.bak"), [0xff, 0xfe]).unwrap();
     let report = install(&options(&home, false), &FakeRunner::new(&["codex"])).unwrap();
-    let lines = report.lines.join("\n");
+    let lines = slashes(&report.lines.join("\n"));
     for (index, (path, original)) in files.iter().zip(&originals).enumerate() {
         assert_eq!(
             std::fs::read_to_string(with(path, ".bak")).unwrap(),
@@ -799,7 +804,7 @@ fn a_bak_file_of_the_user_is_not_overwritten() {
         assert_eq!(&std::fs::read_to_string(&copy).unwrap(), original);
         // Codex writes its configuration, the report does not name that copy.
         assert!(
-            index == 2 || lines.contains(&format!("backup kept at {}", copy.display())),
+            index == 2 || lines.contains(&slashes(&format!("backup kept at {}", copy.display()))),
             "{lines}"
         );
     }
