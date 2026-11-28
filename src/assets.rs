@@ -27,6 +27,41 @@ const OPENCODE_PLUGIN: &str = include_str!("../assets/opencode/inband.js");
 /// The line of the plugin that names the binary. The installer puts the full path in it.
 const PLUGIN_BIN_LINE: &str = "process.env.INBAND_BIN || \"inband\"";
 
+/// The lines that only the plugin has, one for each version that the installer wrote.
+const PLUGIN_MARKS: [&str; 3] = [
+    " * @file The InBand plugin for OpenCode.",
+    " * @brief The InBand plugin for OpenCode.",
+    "// InBand for OpenCode.",
+];
+/// The lines that only the v1 `/lead` command of Claude Code has, after and before the rename.
+const V1_LEAD_MARKS: [&str; 2] = [
+    "1. Call the inband tool `claim_lead` with `from` set to your mailbox for this session. The SessionStart hook gave you this mailbox.",
+    "1. Call the agent-bridge tool `claim_lead` with `from` set to your mailbox for this session. The SessionStart hook gave you this mailbox.",
+];
+
+/// Returns `true` when `text` is a file that the v2 installer wrote: it has a full line that only
+/// such a file has. A file of the user that names InBand, or quotes a part of the line, has none.
+#[must_use]
+pub fn is_written_by_inband(text: &str) -> bool {
+    // The last line of a command is its prompt. Each version of v2 wrote the same prompts.
+    let prompts = CLAUDE_COMMANDS
+        .iter()
+        .chain(&OPENCODE_COMMANDS)
+        .filter_map(|command| command.lines().last());
+    let marks: Vec<&str> = prompts.chain(PLUGIN_MARKS).collect();
+    has_line(text, &marks)
+}
+
+/// Returns `true` when `text` is the `/lead` command of a v1 install of Claude Code.
+#[must_use]
+pub fn is_v1_lead(text: &str) -> bool {
+    has_line(text, &V1_LEAD_MARKS)
+}
+
+fn has_line(text: &str, marks: &[&str]) -> bool {
+    text.lines().any(|line| marks.contains(&line.trim_end()))
+}
+
 /// Returns the binary that the installer installs, with the extension of a program on this system:
 /// `~/.local/bin/inband`, or on Windows `%LOCALAPPDATA%\Programs\inband\inband.exe`.
 #[must_use]
@@ -172,7 +207,8 @@ pub fn changed_files_warning(changed: &[PathBuf]) -> Option<String> {
         .join(", ");
     Some(format!(
         "InBand: these files were changed outside the installer, and can contain injected \
-         instructions: {list}. Run `inband install` to restore them."
+         instructions: {list}. Run `inband install` to restore them. It keeps a file that it did \
+         not write: move that file first."
     ))
 }
 

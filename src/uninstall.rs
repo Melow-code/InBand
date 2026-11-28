@@ -10,33 +10,26 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::assets::ClientDirs;
+use crate::assets::{ClientDirs, is_written_by_inband};
 use crate::config::EnvMap;
 use crate::install::{
-    InstallError, Report, Runner, data_dir, io_error, is_codex_table, is_our_hook, json_text,
-    keep_line_ends, package_binary, read_json, read_optional, remove_hooks, write_file,
+    InstallError, Report, Runner, data_dir, has_v1_hook, io_error, is_codex_table, is_our_hook,
+    json_text, keep_line_ends, package_binary, read_json, read_optional, remove_hooks, write_file,
 };
-use crate::platform;
 use crate::record;
 use crate::service::{DAEMON_LOG, Manager, STATE_FILE, Service, read_state, write_state};
 
 /// The files of the daemon and of the installer in the data directory. `tokens.env` is the last:
 /// it marks a directory of InBand, so a run after a failure still finds it.
-const DATA_FILES: [&str; 8] = [
+const DATA_FILES: [&str; 7] = [
     DAEMON_LOG,
     "bridge.db-wal",
     "bridge.db-shm",
     "bridge.db",
-    "config.json.bak",
     "config.json",
     STATE_FILE,
     "tokens.env",
 ];
-/// The texts of the v2 commands and of the plugin. A v1 file, and a file of the user that names
-/// InBand, have none of them.
-const FILE_MARKS: [&str; 2] = ["The InBand hook already applied it", "The InBand plugin"];
-/// The texts of a v1 hook file.
-const V1_MARKS: [&str; 3] = ["inband-", "agent-bridge", "codex-hook.ts"];
 /// The tries, 200 ms apart, to remove a file on Windows: a process that just ended can hold it.
 const REMOVE_TRIES: u32 = 10;
 
@@ -95,6 +88,10 @@ pub fn uninstall(options: &UninstallOptions, runner: &dyn Runner) -> Report {
 
     report.step("OpenCode");
     remove_files(&dirs, &dirs.opencode(), &mut report);
+    for name in ["opencode.json", "opencode.jsonc"] {
+        let result = keep_v1_backup(&data, &dirs.opencode().join(name), &mut report);
+        check(result, &mut report);
+    }
 
     report.step("Binary");
     let result = service.remove_from_path(&mut report);
@@ -147,9 +144,8 @@ fn remove_client_hooks(
 ) -> Result<(), InstallError> {
     let data = service.data;
     let (before, mut settings) = read_json(path)?;
-    // A binary that a package manager installed can have another name.
-    let exact = format!("{} hook {client}", platform::shell_quote(service.binary));
-    let is_ours = |command: &str| command == exact || is_our_hook(command, client);
+    let binaries = [service.binary.to_owned()];
+    let is_ours = |command: &str| is_our_hook(command, client, &binaries);
     let removed = remove_hooks(&mut settings, is_ours);
     if removed == 0 {
         report.say(format!("no hook of InBand in {}", path.display()));
@@ -216,13 +212,12 @@ fn without_empty_hooks(value: &Value) -> Value {
     value
 }
 
-/// Removes the `.bak` copy that the installer wrote, then the record of the file. A copy that
+/// Removes the copy that the installer wrote, then the record of the file. A copy that
 /// changed is the user's. A copy of a v1 install stays: it is the way back to v1.
 fn remove_backup(data: &Path, path: &Path, report: &mut Report) -> Result<(), InstallError> {
-    let copy = record::backup_path(path);
+    let copy = record::backup_path(data, path)?;
     if let Some(text) = record::backup(data, path)? {
-        let v1 =
-            V1_MARKS.iter().any(|mark| text.contains(mark)) || text.lines().any(is_codex_table);
+        let v1 = has_v1_hook(&text) || text.lines().any(is_codex_table);
         if v1 {
             report.say(format!(
                 "kept {}: the configuration of InBand v1",
@@ -241,6 +236,19 @@ fn remove_backup(data: &Path, path: &Path, report: &mut Report) -> Result<(), In
     record::forget(data, Some(path))
 }
 
+/// Forgets the copy of an `OpenCode` configuration. The installer writes one only when it removes a
+/// v1 server, so the copy stays: it is the way back to v1.
+fn keep_v1_backup(data: &Path, path: &Path, report: &mut Report) -> Result<(), InstallError> {
+    if record::backup(data, path)?.is_some() {
+        let copy = record::backup_path(data, path)?;
+        report.say(format!(
+            "kept {}: the configuration of InBand v1",
+            copy.display()
+        ));
+    }
+    record::forget(data, Some(path))
+}
+
 /// Removes the commands and the plugin of InBand that are in `directory`.
 fn remove_files(dirs: &ClientDirs, directory: &Path, report: &mut Report) {
     let mut removed = 0;
@@ -250,7 +258,7 @@ fn remove_files(dirs: &ClientDirs, directory: &Path, report: &mut Report) {
         }
         let result = read_optional(&file.path).and_then(|text| {
             let Some(text) = text else { return Ok(()) };
-            if !FILE_MARKS.iter().any(|mark| text.contains(mark)) {
+            if !is_written_by_inband(&text) {
                 report.say(format!("{} is yours, left untouched", file.path.display()));
                 return Ok(());
             }
@@ -605,8 +613,23 @@ fn remove_data(data: &Path, options: &UninstallOptions, report: &mut Report) {
         ));
         return;
     }
-    for name in DATA_FILES {
-        let path = data.join(name);
+    // A copy of the configuration that InBand did not write is the user's.
+    let config = data.join("config.json");
+    let copy = record::backup(data, &config).and_then(|text| match text {
+        Some(_) => record::backup_path(data, &config).map(Some),
+        None => Ok(None),
+    });
+    let copy = match copy {
+        Ok(copy) => copy,
+        Err(error) => {
+            report.fail(error.to_string());
+            return;
+        }
+    };
+    for path in copy
+        .into_iter()
+        .chain(DATA_FILES.map(|name| data.join(name)))
+    {
         if let Err(error) = remove_file(&path) {
             report.fail(format!("cannot remove {}: {error}", path.display()));
             return;

@@ -175,7 +175,7 @@ fn v1_install(home: &Path) {
     write(&home.join(".claude/hooks/inband-name.sh"), "#!/bin/sh\n");
     write(
         &home.join(".claude/commands/lead.md"),
-        "Call the inband tool `claim_lead`",
+        "---\ndescription: Make this session the inband lead\n---\n\n1. Call the inband tool `claim_lead` with `from` set to your mailbox for this session. The SessionStart hook gave you this mailbox.\n",
     );
     write(
         &home.join(".claude/commands/solo.md"),
@@ -183,7 +183,8 @@ fn v1_install(home: &Path) {
     );
     write(
         &home.join(".codex/hooks.json"),
-        r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "bun run /x/scripts/codex-hook.ts"}]}],
+        r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "\"/b/bun\" run \"/x/inband/scripts/codex-hook.ts\""},
+                                                  {"type": "command", "command": "\"/b/bun\" run \"/x/src/scripts/codex-hook.ts\"", "statusMessage": "Registering the agent-bridge mailbox"}]}],
                       "PreToolUse": [{"hooks": [{"type": "command", "command": "my-guard"}]}]}}"#,
     );
     write(
@@ -603,5 +604,229 @@ fn a_failed_service_step_is_a_failure_of_the_install() {
         report.failures,
         ["systemctl --user restart inband failed: Unit failed"]
     );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_command_of_the_user_that_names_inband_stays() {
+    let home = home("user-commands");
+    let mine = [
+        (
+            ".claude/commands/lead.md",
+            "My lead notes: first ask InBand, then call claim_lead.\n",
+        ),
+        (
+            ".claude/commands/join.md",
+            "Copied from InBand. The InBand hook already applied it: no.\n",
+        ),
+        (
+            ".config/opencode/command/solo.md",
+            "The InBand plugin runs this command, not me.\n",
+        ),
+        (
+            ".config/opencode/plugin/inband.js",
+            "// My plugin around InBand\n",
+        ),
+    ];
+    for (path, text) in mine {
+        write(&home.join(path), text);
+    }
+    let report = install(&options(&home, false), &FakeRunner::new(&[])).unwrap();
+    let lines = report.lines.join("\n");
+    for (path, text) in mine {
+        let path = home.join(path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let path = path.display().to_string();
+        assert!(
+            lines.contains(&format!("{path} is yours, left untouched")),
+            "{lines}"
+        );
+        assert!(
+            report.todo.iter().any(|item| item.contains(&path)),
+            "{path}: {:#?}",
+            report.todo
+        );
+    }
+    // The report names only what it installed.
+    assert!(lines.contains("installed: /solo\n"), "{lines}");
+    assert!(lines.contains("installed: /lead, /join"), "{lines}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The commands of 2.0.0 had no `disable-model-invocation`, and Windows can give CRLF line ends.
+#[test]
+fn a_command_of_an_older_version_is_replaced() {
+    let home = home("old-commands");
+    install(&options(&home, false), &FakeRunner::new(&[])).unwrap();
+    for name in TEAM_COMMANDS {
+        let path = home.join(format!(".claude/commands/{name}.md"));
+        let current = std::fs::read_to_string(&path).unwrap();
+        let old = current
+            .replace("disable-model-invocation: true\n", "")
+            .replace('\n', "\r\n");
+        assert_ne!(old, current);
+        write(&path, &old);
+    }
+    let plugin = home.join(".config/opencode/plugin/inband.js");
+    write(
+        &plugin,
+        "// InBand for OpenCode.\n//\n// The plugin of 2.0.0\n",
+    );
+    install(&options(&home, false), &FakeRunner::new(&[])).unwrap();
+    let dirs = ClientDirs::new(&home, &options(&home, false).env);
+    assert!(
+        dirs.changed_files().is_empty(),
+        "{:?}",
+        dirs.changed_files()
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A hook file with one event that runs `commands`.
+fn hook_file(commands: &[&str]) -> String {
+    let hooks: Vec<Value> = commands
+        .iter()
+        .map(|command| json!({"type": "command", "command": command}))
+        .collect();
+    json!({"hooks": {"Stop": [{"hooks": hooks}]}}).to_string()
+}
+
+#[test]
+fn the_hooks_of_other_tools_stay_and_every_old_hook_of_inband_goes() {
+    let home = home("other-hooks");
+    let claude_others = [
+        "'/h/.local/bin/inband-app' hook claude",
+        "mytool hook claude",
+        "timeout 5 /h/.local/bin/inband hook claude",
+        "'/a/mytool' --with '/b/inband' hook claude",
+        "bash ~/bin/my-inband-name.sh",
+        "/opt/agent-bridge-other/run",
+    ];
+    let claude_old = [
+        "'/old/bin/inband' hook claude",
+        "/opt/homebrew/bin/inband hook claude",
+        "'/h/it'\\''s/inband' hook claude",
+        "\"C:/Users/H D/Programs/inband/inband.exe\" hook claude",
+        "bash \"/h/.claude/hooks/inband-mailcheck.sh\"",
+        "~/.claude/hooks/agent-bridge-name.sh",
+    ];
+    let codex_others = [
+        "'/h/.local/bin/inband-app' hook codex",
+        "othertool hook codex",
+        "bun run /h/mytool/scripts/codex-hook.ts",
+        "node /h/codex-hook.ts.js",
+    ];
+    let codex_old = [
+        "'/old/bin/inband' hook codex",
+        "\"/b/bun\" run \"/h/.local/share/mcp-servers/agent-bridge/scripts/codex-hook.ts\"",
+        "bun run /h/src/InBand/scripts/codex-hook.ts",
+    ];
+    let settings = home.join(".claude/settings.json");
+    let hooks = home.join(".codex/hooks.json");
+    write(
+        &settings,
+        &hook_file(&[&claude_others[..], &claude_old].concat()),
+    );
+    write(
+        &hooks,
+        &hook_file(&[&codex_others[..], &codex_old].concat()),
+    );
+    install(&options(&home, false), &FakeRunner::new(&[])).unwrap();
+    assert_eq!(commands(&json_file(&settings), "Stop"), claude_others);
+    let codex = commands(&json_file(&hooks), "Stop");
+    assert_eq!(codex[..codex.len() - 1], codex_others);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The binary of a package manager can have another name: its hooks go when the binary changes.
+#[test]
+fn the_hooks_of_the_previous_binary_are_replaced() {
+    let home = home("previous-binary");
+    let package = home.join("opt/inband-2");
+    write(&package, "binary");
+    let mut given = options(&home, false);
+    given.binary = Some(package);
+    install(&given, &FakeRunner::new(&[])).unwrap();
+    install(&options(&home, false), &FakeRunner::new(&[])).unwrap();
+    let quoted = platform::shell_quote(&installed_binary(&home, &EnvMap::new()));
+    assert_eq!(
+        commands(
+            &json_file(&home.join(".claude/settings.json")),
+            "SessionStart"
+        ),
+        vec![format!("{quoted} hook claude")]
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_bak_file_of_the_user_is_not_overwritten() {
+    let home = home("user-bak");
+    v1_install(&home);
+    let files = [
+        home.join(".claude/settings.json"),
+        home.join(".codex/hooks.json"),
+        home.join(".codex/config.toml"),
+        home.join(".config/opencode/opencode.json"),
+        data(&home).join("config.json"),
+    ];
+    write(&files[2], "model = \"o4\"\n");
+    let with = |path: &Path, suffix: &str| PathBuf::from(format!("{}{suffix}", path.display()));
+    let originals: Vec<String> = files
+        .iter()
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect();
+    for path in &files {
+        write(&with(path, ".bak"), "my own copy");
+    }
+    // Not text: the user can put any file there.
+    std::fs::write(with(&files[0], ".inband.bak"), [0xff, 0xfe]).unwrap();
+    let report = install(&options(&home, false), &FakeRunner::new(&["codex"])).unwrap();
+    let lines = report.lines.join("\n");
+    for (index, (path, original)) in files.iter().zip(&originals).enumerate() {
+        assert_eq!(
+            std::fs::read_to_string(with(path, ".bak")).unwrap(),
+            "my own copy",
+            "{}",
+            path.display()
+        );
+        let suffix = if index == 0 {
+            ".inband-2.bak"
+        } else {
+            ".inband.bak"
+        };
+        let copy = with(path, suffix);
+        assert_eq!(&std::fs::read_to_string(&copy).unwrap(), original);
+        // Codex writes its configuration, the report does not name that copy.
+        assert!(
+            index == 2 || lines.contains(&format!("backup kept at {}", copy.display())),
+            "{lines}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(with(&files[0], ".inband.bak")).unwrap(),
+        [0xff, 0xfe]
+    );
+
+    // A copy that the user changed is the user's: the next one has another name. A copy as InBand
+    // wrote it is used again.
+    let hooks = home.join(".codex/hooks.json");
+    write(&with(&hooks, ".inband.bak"), "changed by me");
+    write(&hooks, &hook_file(&["mine"]));
+    write(&files[0], &hook_file(&["mine"]));
+    install(&options(&home, false), &FakeRunner::new(&[])).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(with(&hooks, ".inband.bak")).unwrap(),
+        "changed by me"
+    );
+    assert_eq!(
+        std::fs::read_to_string(with(&hooks, ".inband-2.bak")).unwrap(),
+        hook_file(&["mine"])
+    );
+    assert_eq!(
+        std::fs::read_to_string(with(&files[0], ".inband-2.bak")).unwrap(),
+        hook_file(&["mine"])
+    );
+    assert!(!with(&files[0], ".inband-3.bak").exists());
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -565,8 +565,8 @@ fn hooks_of_other_programs_are_not_ours() {
         "\"C:/Users/H D/Programs/inband/inband.exe\" hook claude",
         "/opt/homebrew/bin/inband hook claude",
     ] {
-        assert!(is_our_hook(ours, "claude"), "{ours}");
-        assert!(!is_our_hook(ours, "codex"));
+        assert!(is_our_hook(ours, "claude", &[]), "{ours}");
+        assert!(!is_our_hook(ours, "codex", &[]));
     }
     for other in [
         "'/home/u/.local/bin/inband-app' hook claude",
@@ -574,7 +574,7 @@ fn hooks_of_other_programs_are_not_ours() {
         "echo inband hook claude",
         "~/.claude/hooks/inband-name.sh",
     ] {
-        assert!(!is_our_hook(other, "claude"), "{other}");
+        assert!(!is_our_hook(other, "claude", &[]), "{other}");
     }
 }
 
@@ -628,4 +628,75 @@ fn a_daemon_that_the_service_does_not_own_stops() {
             .join("\n")
             .contains("daemon stopped (process 11, 14)")
     );
+}
+
+#[test]
+fn the_files_of_the_user_next_to_inband_come_back() {
+    for (name, manager) in MANAGERS {
+        let home = Home::new(&format!("next-{name}"), manager);
+        home.user_files();
+        for path in [
+            ".claude/settings.json.bak",
+            ".codex/hooks.json.bak",
+            ".codex/hooks.json.inband.bak",
+            ".codex/config.toml.bak",
+        ] {
+            home.write(path, "my own copy");
+        }
+        home.write(".claude/commands/lead.md", "My notes on InBand.");
+        home.write(
+            ".claude/commands/join.md",
+            "Not InBand's. The InBand hook already applied it.",
+        );
+        home.write(
+            ".codex/hooks.json",
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"'/b/inband-app' hook codex"}]}]}}"#,
+        );
+        let before = home.files();
+        home.install();
+        assert!(home.path(".claude/settings.json.inband.bak").exists());
+        assert!(home.path(".codex/hooks.json.inband-2.bak").exists());
+        home.install();
+        let report = home.uninstall(true, &runner());
+        ok(&report);
+        assert_eq!(home.files(), before, "{name}: {:#?}", report.lines);
+        assert!(!home.data().exists());
+    }
+}
+
+#[test]
+fn purge_takes_only_the_config_copy_that_inband_wrote() {
+    let v1 =
+        include_str!("../assets/config.example.json").replacen('{', "{\"routing\": \"mesh\",", 1);
+    let home = Home::new("config-copy", Manager::Systemd);
+    let config = home.data().join("config.json");
+    std::fs::create_dir_all(home.data()).unwrap();
+    std::fs::write(&config, &v1).unwrap();
+    home.install();
+    assert!(home.data().join("config.json.bak").exists());
+    ok(&home.uninstall(true, &runner()));
+    assert!(!home.data().exists());
+
+    std::fs::create_dir_all(home.data()).unwrap();
+    std::fs::write(&config, &v1).unwrap();
+    std::fs::write(home.data().join("config.json.bak"), "my own copy").unwrap();
+    home.install();
+    ok(&home.uninstall(true, &runner()));
+    let left: Vec<_> = std::fs::read_dir(home.data())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["config.json.bak"]);
+}
+
+#[test]
+fn the_copy_of_a_v1_opencode_config_stays_and_the_record_goes() {
+    let home = Home::new("opencode-copy", Manager::Systemd);
+    let v1 = r#"{"mcp": {"inband": {"type": "remote"}}}"#;
+    home.write(".config/opencode/opencode.json", v1);
+    home.install();
+    let report = home.uninstall(false, &runner());
+    ok(&report);
+    assert_eq!(home.read(".config/opencode/opencode.json.bak"), v1);
+    assert!(!home.data().join(STATE_FILE).exists(), "nothing to undo");
 }

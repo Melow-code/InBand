@@ -2,7 +2,7 @@
 //! machine.
 //!
 //! The installer is safe to run again, and migrates a v1 install: it removes the v1 hooks, MCP
-//! entries and commands, keeps a `.bak` copy of each configuration file before it changes it, and
+//! entries and commands, keeps a copy (`.bak`) of each configuration file before it changes it, and
 //! leaves the files and hooks of the user as they are.
 
 use std::fmt::Write as _;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::assets::{ClientDirs, TEAM_COMMANDS};
+use crate::assets::{ClientDirs, TEAM_COMMANDS, is_v1_lead, is_written_by_inband};
 use crate::config::{EnvMap, load_bridge_config};
 use crate::platform::{self, Access};
 use crate::record;
@@ -26,10 +26,26 @@ const TOKEN_VARS: [&str; 4] = [
     "INBAND_CODEX_TOKEN",
     "INBAND_OPENCODE_TOKEN",
 ];
-/// A text that only the files of InBand contain. A file without it belongs to the user.
+/// A text that the service files of InBand contain. A file without it belongs to the user.
 pub(crate) const OURS_MARKER: &str = "InBand";
-/// A text that only the v1 command files contain: the name of the v1 tool `claim_lead`.
+/// A text of the v1 command files: the name of the v1 tool `claim_lead`.
 const V1_MARKER: &str = "claim_lead";
+/// The hook scripts of v1, after and before the rename.
+const V1_CLAUDE_SCRIPTS: [&str; 6] = [
+    "inband-name.sh",
+    "inband-disconnect.sh",
+    "inband-mailcheck.sh",
+    "agent-bridge-name.sh",
+    "agent-bridge-disconnect.sh",
+    "agent-bridge-mailcheck.sh",
+];
+/// The messages of the Codex hooks of v1, after and before the rename.
+const V1_CODEX_MESSAGES: [&str; 4] = [
+    "Registering the inband mailbox",
+    "Checking the inband mailbox",
+    "Registering the agent-bridge mailbox",
+    "Checking the agent-bridge mailbox",
+];
 const CODEX_TABLE: &str = "[mcp_servers.inband]";
 const CODEX_APPROVE: &str = "default_tools_approval_mode = \"approve\"";
 /// The port of the daemon when `config.json` names none.
@@ -179,6 +195,8 @@ pub fn install(options: &InstallOptions, runner: &dyn Runner) -> Result<Report, 
         None => package_binary(&options.source_binary),
     };
     let mut state = crate::service::read_state(&data)?;
+    // The hooks of the previous install name its binary.
+    let previous = state["binary"].as_str().map(PathBuf::from);
     if let Some(binary) = &kept {
         dirs.binary.clone_from(binary);
         report.say(format!(
@@ -198,6 +216,7 @@ pub fn install(options: &InstallOptions, runner: &dyn Runner) -> Result<Report, 
     crate::service::write_state(&data, &state)?;
     let binary = dirs.binary.clone();
     report.binary.clone_from(&binary);
+    let binaries: Vec<PathBuf> = std::iter::once(binary.clone()).chain(previous).collect();
     let service = Service {
         manager: options.manager,
         home,
@@ -224,19 +243,19 @@ pub fn install(options: &InstallOptions, runner: &dyn Runner) -> Result<Report, 
 
     report.step("Claude Code");
     if client_present(&dirs.claude, "claude", runner) {
-        install_claude(&dirs, &data, runner, &mut report)?;
+        install_claude(&dirs, &data, &binaries, runner, &mut report)?;
     } else {
         report.say("not found, skipped");
     }
     report.step("Codex");
     if client_present(&dirs.codex, "codex", runner) {
-        install_codex(&dirs, &data, runner, &mut report)?;
+        install_codex(&dirs, &data, &binaries, runner, &mut report)?;
     } else {
         report.say("not found, skipped");
     }
     report.step("OpenCode");
     if client_present(&dirs.opencode(), "opencode", runner) {
-        install_opencode(&dirs, &mut report)?;
+        install_opencode(&dirs, &data, &mut report)?;
     } else {
         report.say("not found, skipped");
     }
@@ -360,16 +379,21 @@ pub(crate) fn read_json(path: &Path) -> Result<(Option<String>, Value), InstallE
     Ok((Some(text), value))
 }
 
-/// Writes a JSON object when it changed, after a `.bak` copy of the previous file. Returns `true`
-/// when the file changed. The file keeps its key order, its indent and its line ends.
-fn write_json(path: &Path, before: Option<&str>, value: &Value) -> Result<bool, InstallError> {
+/// Writes a JSON object when it changed, after a copy of the previous file (see
+/// [`record::write_backup`]). Returns `true` when the file changed. The file keeps its key order,
+/// its indent and its line ends.
+fn write_json(
+    data: &Path,
+    path: &Path,
+    before: Option<&str>,
+    value: &Value,
+) -> Result<bool, InstallError> {
     let text = json_text(before, value);
     if before == Some(text.as_str()) {
         return Ok(false);
     }
     if let Some(before) = before {
-        let backup = PathBuf::from(format!("{}.bak", path.display()));
-        write_file(&backup, before, None)?;
+        record::write_backup(data, path, before)?;
     }
     if let Some(parent) = path.parent() {
         create_dir(parent)?;
@@ -379,13 +403,13 @@ fn write_json(path: &Path, before: Option<&str>, value: &Value) -> Result<bool, 
 }
 
 /// Writes the hooks of a client, as [`write_json`] does, and records what the uninstall needs to
-/// give the previous file back: that InBand made the file, or which `.bak` copy InBand wrote.
+/// give the previous file back: that InBand made the file, or which copy InBand wrote.
 fn write_hooks(
     data: &Path,
     path: &Path,
     before: Option<&str>,
     value: &Value,
-    client: &str,
+    is_ours: impl Fn(&str) -> bool,
 ) -> Result<bool, InstallError> {
     let text = json_text(before, value);
     if before == Some(text.as_str()) {
@@ -394,7 +418,7 @@ fn write_hooks(
     match before {
         None => record::created(data, path)?,
         // A reinstall keeps the copy of the file before InBand.
-        Some(before) if has_hooks(before, client) && record::backup(data, path)?.is_some() => {}
+        Some(before) if has_hooks(before, is_ours) && record::backup(data, path)?.is_some() => {}
         Some(before) => record::write_backup(data, path, before)?,
     }
     if let Some(parent) = path.parent() {
@@ -405,15 +429,22 @@ fn write_hooks(
 }
 
 /// Returns `true` when a hook file has a hook of InBand v2.
-fn has_hooks(text: &str, client: &str) -> bool {
-    serde_json::from_str::<Value>(text)
-        .is_ok_and(|mut value| remove_hooks(&mut value, |command| is_our_hook(command, client)) > 0)
+fn has_hooks(text: &str, is_ours: impl Fn(&str) -> bool) -> bool {
+    serde_json::from_str::<Value>(text).is_ok_and(|mut value| remove_hooks(&mut value, is_ours) > 0)
 }
 
 /// Returns `true` for a hook command that InBand v2 writes: `<path of inband> hook <client>`.
 ///
-/// Another program can have the same arguments, so the name of the program counts too.
-pub(crate) fn is_our_hook(command: &str, client: &str) -> bool {
+/// Another program can have the same arguments, so the name of the program counts too: `inband`, in
+/// any directory, because an earlier install can have another path. A binary of `binaries`, that a
+/// package manager installed, can have another name.
+pub(crate) fn is_our_hook(command: &str, client: &str, binaries: &[PathBuf]) -> bool {
+    if binaries
+        .iter()
+        .any(|binary| command == hook_command(binary, client))
+    {
+        return true;
+    }
     let Some(program) = command
         .trim()
         .strip_suffix(client)
@@ -421,9 +452,37 @@ pub(crate) fn is_our_hook(command: &str, client: &str) -> bool {
     else {
         return false;
     };
-    let program = program.trim_matches(['\'', '"']);
-    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    // One word: a line of the user that runs InBand through another program stays.
+    let Some(program) = one_word(program) else {
+        return false;
+    };
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(&program);
     name == "inband" || name.eq_ignore_ascii_case("inband.exe")
+}
+
+/// The hook command that the installer writes.
+fn hook_command(binary: &Path, client: &str) -> String {
+    format!("{} hook {client}", platform::shell_quote(binary))
+}
+
+/// Returns the text of a shell word without its quotes, or `None` for more than one word.
+fn one_word(text: &str) -> Option<String> {
+    for quote in ['\'', '"'] {
+        if let Some(inner) = text
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+        {
+            // A quote in the path, as `platform::shell_quote` writes it.
+            let inner = if quote == '\'' {
+                inner.replace(r"'\''", "")
+            } else {
+                inner.to_owned()
+            };
+            return (!inner.contains(quote)).then_some(inner);
+        }
+    }
+    (!text.contains(|c: char| c.is_whitespace() || "'\"`;&|()<>".contains(c)))
+        .then(|| text.to_owned())
 }
 
 /// Removes the hooks that `is_ours` accepts, then the groups, the events and the `hooks` object
@@ -683,8 +742,9 @@ fn write_config(
     }
     let parsed = load_bridge_config(&text, &check_env)
         .map_err(|error| InstallError::Invalid(format!("{}: {error}", path.display())))?;
-    if write_json(&path, before.as_deref(), &config)? && before.is_some() {
-        report.say(format!("updated, backup kept at {}.bak", path.display()));
+    if write_json(data, &path, before.as_deref(), &config)? && before.is_some() {
+        let copy = record::backup_path(data, &path)?;
+        report.say(format!("updated, backup kept at {}", copy.display()));
     } else if before.is_some() {
         report.say("up to date");
     }
@@ -699,7 +759,7 @@ fn write_config(
 fn set_hooks(
     settings: &mut Value,
     events: &[(&str, Value)],
-    is_ours: impl Fn(&str) -> bool,
+    is_ours: impl Fn(&Value) -> bool,
 ) -> usize {
     let mut removed = 0;
     let Some(object) = settings.as_object_mut() else {
@@ -723,7 +783,7 @@ fn set_hooks(
                 return true;
             };
             let before = list.len();
-            list.retain(|hook| !hook["command"].as_str().is_some_and(&is_ours));
+            list.retain(|hook| !is_ours(hook));
             removed += before - list.len();
             !list.is_empty()
         });
@@ -747,32 +807,51 @@ fn set_hooks(
     removed
 }
 
-/// Writes a file of InBand, unless the user put another file at this path.
-fn write_owned(path: &Path, text: &str, report: &mut Report) -> Result<(), InstallError> {
-    if let Some(existing) = read_optional(path)?
-        && existing != text
-        && !existing.contains(OURS_MARKER)
-        && !existing.contains(V1_MARKER)
-    {
-        report.say(format!("{} is yours, left untouched", path.display()));
-        return Ok(());
+/// Writes a file of InBand. A file that InBand did not write stays. Returns `false` in that case.
+fn write_owned(path: &Path, text: &str, report: &mut Report) -> Result<bool, InstallError> {
+    if let Some(existing) = read_optional(path)? {
+        if existing == text {
+            return Ok(true);
+        }
+        let v1 = is_v1_lead(&existing) && path.file_name().is_some_and(|name| name == "lead.md");
+        if !v1 && !is_written_by_inband(&existing) {
+            report.say(format!(
+                "{} is yours, left untouched: the file of InBand is NOT installed there",
+                path.display()
+            ));
+            report.todo.push(format!(
+                "To use InBand there, move your file {}, then run inband install again",
+                path.display()
+            ));
+            return Ok(false);
+        }
     }
     if let Some(parent) = path.parent() {
         create_dir(parent)?;
     }
-    write_file(path, text, None)
+    write_file(path, text, None)?;
+    Ok(true)
 }
 
-/// Writes the files of InBand that are in `directory`.
+/// Writes the files of InBand that are in `directory`, and reports them.
 fn write_managed(
     dirs: &ClientDirs,
     directory: &Path,
     report: &mut Report,
 ) -> Result<(), InstallError> {
+    let mut written = Vec::new();
     for file in dirs.managed_files() {
-        if file.path.starts_with(directory) {
-            write_owned(&file.path, &file.text, report)?;
+        if file.path.starts_with(directory) && write_owned(&file.path, &file.text, report)? {
+            let stem = file.path.file_stem().unwrap_or_default().to_string_lossy();
+            written.push(if stem == "inband" {
+                "the plugin".to_owned()
+            } else {
+                format!("/{stem}")
+            });
         }
+    }
+    if !written.is_empty() {
+        report.say(format!("installed: {}", written.join(", ")));
     }
     Ok(())
 }
@@ -786,16 +865,21 @@ fn remove_v1(path: &Path, report: &mut Report) -> Result<(), InstallError> {
     Ok(())
 }
 
-fn is_claude_hook(command: &str) -> bool {
-    [
-        "inband-name.sh",
-        "inband-disconnect.sh",
-        "inband-mailcheck.sh",
-        "/agent-bridge-",
-    ]
-    .iter()
-    .any(|old| command.contains(old))
-        || command.ends_with(" hook claude")
+/// Returns `true` for a hook command of Claude Code that InBand v1 wrote: it runs one of its
+/// scripts.
+fn is_v1_claude_hook(command: &str) -> bool {
+    command
+        .split(|c: char| c.is_whitespace() || "/\\'\"".contains(c))
+        .any(|part| V1_CLAUDE_SCRIPTS.contains(&part))
+}
+
+/// Tells where the copy of a changed hook file is.
+fn say_backup(data: &Path, path: &Path, report: &mut Report) -> Result<(), InstallError> {
+    if record::backup(data, path)?.is_some() {
+        let copy = record::backup_path(data, path)?;
+        report.say(format!("backup kept at {}", copy.display()));
+    }
+    Ok(())
 }
 
 /// Writes the Claude Code hooks and commands, and replaces the v1 MCP servers with the shim. v1
@@ -803,13 +887,14 @@ fn is_claude_hook(command: &str) -> bool {
 fn install_claude(
     dirs: &ClientDirs,
     data: &Path,
+    binaries: &[PathBuf],
     runner: &dyn Runner,
     report: &mut Report,
 ) -> Result<(), InstallError> {
     let (dir, binary) = (&dirs.claude, &dirs.binary);
     let settings_path = dir.join("settings.json");
     let (before, mut settings) = read_json(&settings_path)?;
-    let command = format!("{} hook claude", platform::shell_quote(binary));
+    let command = hook_command(binary, "claude");
     let hook = |timeout: u64| json!({ "type": "command", "command": command, "timeout": timeout });
     let events = [
         ("SessionStart", hook(10)),
@@ -817,12 +902,20 @@ fn install_claude(
         ("PostToolUse", hook(5)),
         ("SessionEnd", hook(5)),
     ];
-    let removed = set_hooks(&mut settings, &events, is_claude_hook);
-    write_hooks(data, &settings_path, before.as_deref(), &settings, "claude")?;
+    let is_ours = |command: &str| is_our_hook(command, "claude", binaries);
+    let removed = set_hooks(&mut settings, &events, |hook| {
+        hook["command"]
+            .as_str()
+            .is_some_and(|command| is_ours(command) || is_v1_claude_hook(command))
+    });
+    let changed = write_hooks(data, &settings_path, before.as_deref(), &settings, is_ours)?;
     report.say(format!(
         "hooks set in {} ({removed} old hook(s) replaced)",
         settings_path.display()
     ));
+    if changed {
+        say_backup(data, &settings_path, report)?;
+    }
     let hooks_dir = dir.join("hooks");
     for name in [
         "inband-name.sh",
@@ -837,7 +930,6 @@ fn install_claude(
         }
     }
     write_managed(dirs, &dir.join("commands"), report)?;
-    report.say("commands /lead, /join and /solo installed");
 
     let shim = binary.display().to_string();
     if let Some(claude) = runner.find("claude") {
@@ -870,8 +962,43 @@ fn install_claude(
     Ok(())
 }
 
-fn is_codex_hook(command: &str) -> bool {
-    command.contains("codex-hook.ts") || command.ends_with(" hook codex")
+/// Returns `true` for a Codex hook that InBand v1 wrote: it runs `scripts/codex-hook.ts` of the v1
+/// checkout. Another tool can have a script with this name, so the name of the checkout, or the
+/// message of the hook, counts too.
+fn is_v1_codex_hook(hook: &Value) -> bool {
+    let Some(command) = hook["command"].as_str() else {
+        return false;
+    };
+    let command = command.trim().replace('\\', "/");
+    let Some(checkout) = command
+        .trim_end_matches(['\'', '"'])
+        .strip_suffix("/scripts/codex-hook.ts")
+    else {
+        return false;
+    };
+    let name = checkout.rsplit('/').next().unwrap_or(checkout);
+    ["inband", "agent-bridge"]
+        .iter()
+        .any(|own| name.eq_ignore_ascii_case(own))
+        || hook["statusMessage"]
+            .as_str()
+            .is_some_and(|message| V1_CODEX_MESSAGES.contains(&message))
+}
+
+/// Returns `true` when a hook file has a hook of InBand v1.
+pub(crate) fn has_v1_hook(text: &str) -> bool {
+    let Ok(settings) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    let groups = settings["hooks"].as_object().into_iter().flatten();
+    groups
+        .filter_map(|(_, groups)| groups.as_array())
+        .flatten()
+        .filter_map(|group| group["hooks"].as_array())
+        .flatten()
+        .any(|hook| {
+            is_v1_codex_hook(hook) || hook["command"].as_str().is_some_and(is_v1_claude_hook)
+        })
 }
 
 /// Writes the Codex hooks and skills, and adds the shim as a stdio MCP server.
@@ -881,13 +1008,14 @@ fn is_codex_hook(command: &str) -> bool {
 fn install_codex(
     dirs: &ClientDirs,
     data: &Path,
+    binaries: &[PathBuf],
     runner: &dyn Runner,
     report: &mut Report,
 ) -> Result<(), InstallError> {
     let (dir, binary) = (&dirs.codex, &dirs.binary);
     let hooks_path = dir.join("hooks.json");
     let (before, mut hooks) = read_json(&hooks_path)?;
-    let command = format!("{} hook codex", platform::shell_quote(binary));
+    let command = hook_command(binary, "codex");
     let hook = |message: &str| json!({ "type": "command", "command": command, "statusMessage": message, "timeout": 5 });
     let events = [
         ("SessionStart", hook("Registering the inband mailbox")),
@@ -897,13 +1025,17 @@ fn install_codex(
         ),
         ("Stop", hook("Checking the inband mailbox")),
     ];
-    let removed = set_hooks(&mut hooks, &events, is_codex_hook);
-    let changed = write_hooks(data, &hooks_path, before.as_deref(), &hooks, "codex")?;
+    let is_ours = |command: &str| is_our_hook(command, "codex", binaries);
+    let removed = set_hooks(&mut hooks, &events, |hook| {
+        hook["command"].as_str().is_some_and(is_ours) || is_v1_codex_hook(hook)
+    });
+    let changed = write_hooks(data, &hooks_path, before.as_deref(), &hooks, is_ours)?;
     report.say(format!(
         "hooks set in {} ({removed} old hook(s) replaced)",
         hooks_path.display()
     ));
     if changed {
+        say_backup(data, &hooks_path, report)?;
         report
             .todo
             .push("Codex asks you to trust the new hooks on its next start".to_owned());
@@ -955,7 +1087,7 @@ fn record_codex_config(data: &Path, path: &Path) -> Result<bool, InstallError> {
     }
     record::forget_installed(data, path)?;
     let ours = text.lines().any(is_codex_table) && text.contains("shim");
-    if ours || !record::backup_is_free(data, path)? {
+    if ours {
         return Ok(false);
     }
     record::write_backup(data, path, &text)?;
@@ -1005,11 +1137,14 @@ fn approve_codex_tools(path: &Path, report: &mut Report) -> Result<(), InstallEr
 ///
 /// `opencode mcp add` writes `opencode.jsonc`. A rewrite would lose the comments of such a file, so
 /// the user removes the entry there.
-fn install_opencode(dirs: &ClientDirs, report: &mut Report) -> Result<(), InstallError> {
+fn install_opencode(
+    dirs: &ClientDirs,
+    data: &Path,
+    report: &mut Report,
+) -> Result<(), InstallError> {
     let dir = &dirs.opencode();
     write_managed(dirs, dir, report)?;
     remove_v1(&dir.join("commands/lead.md"), report)?;
-    report.say("plugin and commands /lead, /join and /solo installed");
 
     for name in ["opencode.json", "opencode.jsonc"] {
         let path = dir.join(name);
@@ -1032,8 +1167,13 @@ fn install_opencode(dirs: &ClientDirs, report: &mut Report) -> Result<(), Instal
             .and_then(|servers| servers.shift_remove("inband"))
             .is_some();
         if removed {
-            write_json(&path, Some(&text), &config)?;
-            report.say(format!("removed the v1 MCP entry from {}", path.display()));
+            write_json(data, &path, Some(&text), &config)?;
+            let copy = record::backup_path(data, &path)?;
+            report.say(format!(
+                "removed the v1 MCP entry from {}, backup kept at {}",
+                path.display(),
+                copy.display()
+            ));
         }
     }
     report.todo.push(

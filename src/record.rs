@@ -9,14 +9,17 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::install::{InstallError, io_error, read_optional, write_file};
+use crate::install::{InstallError, io_error, write_file};
 use crate::service::{read_state, write_state};
 
 /// The digest of the binary that the installer copied.
 pub(crate) const COPIED: &str = "copied";
 const FILES: &str = "files";
-/// The digest of the `.bak` copy that the installer wrote.
+/// The digest of the copy that the installer wrote.
 const BACKUP: &str = "backup";
+/// What the name of the copy adds to the name of the file, when it is not [`BACKUP_SUFFIX`].
+const SUFFIX: &str = "backupSuffix";
+const BACKUP_SUFFIX: &str = ".bak";
 /// The installer made the file.
 const CREATED: &str = "created";
 /// The digest of the file after the install.
@@ -30,8 +33,39 @@ pub(crate) fn file_digest(path: &Path) -> Result<String, InstallError> {
     Ok(digest(&std::fs::read(path).map_err(io_error(path))?))
 }
 
-pub(crate) fn backup_path(path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.bak", path.display()))
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// The path of the copy that the installer wrote, or would write first.
+pub(crate) fn backup_path(data: &Path, path: &Path) -> Result<PathBuf, InstallError> {
+    let suffix = get(data, path, SUFFIX)?;
+    let suffix = suffix.as_ref().and_then(Value::as_str);
+    Ok(with_suffix(path, suffix.unwrap_or(BACKUP_SUFFIX)))
+}
+
+/// The suffix of the next copy: the copy that the installer wrote before, else the first name that
+/// no file has.
+fn free_suffix(data: &Path, path: &Path) -> Result<String, InstallError> {
+    if backup(data, path)?.is_some() {
+        let suffix = get(data, path, SUFFIX)?;
+        let suffix = suffix.as_ref().and_then(Value::as_str);
+        return Ok(suffix.unwrap_or(BACKUP_SUFFIX).to_owned());
+    }
+    let mut suffix = BACKUP_SUFFIX.to_owned();
+    let mut number = 1_u32;
+    // Not `exists`: a link to nothing is a file of the user too.
+    while with_suffix(path, &suffix).symlink_metadata().is_ok() {
+        suffix = if number == 1 {
+            ".inband.bak".to_owned()
+        } else {
+            format!(".inband-{number}.bak")
+        };
+        number += 1;
+    }
+    Ok(suffix)
 }
 
 fn get(data: &Path, path: &Path, field: &str) -> Result<Option<Value>, InstallError> {
@@ -70,29 +104,37 @@ pub(crate) fn is_created(data: &Path, path: &Path) -> Result<bool, InstallError>
     Ok(get(data, path, CREATED)?.is_some())
 }
 
-/// Writes the `.bak` copy of a file, and records it.
+/// Writes the copy of a file, and records it. The name is `<file>.bak`, unless a file that InBand
+/// did not write has it.
 pub(crate) fn write_backup(data: &Path, path: &Path, text: &str) -> Result<(), InstallError> {
-    let copy = backup_path(path);
+    let suffix = free_suffix(data, path)?;
+    let copy = with_suffix(path, &suffix);
     if !copy.exists() {
+        std::fs::File::create_new(&copy).map_err(io_error(&copy))?;
         // The copy of a private file is private too.
-        std::fs::write(&copy, "").map_err(io_error(&copy))?;
         crate::platform::copy_access(path, &copy).map_err(io_error(&copy))?;
     }
     write_file(&copy, text, None)?;
+    let renamed = (suffix != BACKUP_SUFFIX).then(|| json!(suffix));
+    set(data, path, SUFFIX, renamed)?;
     set(data, path, BACKUP, Some(json!(digest(text.as_bytes()))))
 }
 
-/// Returns the `.bak` copy that the installer wrote, when it is as the installer wrote it.
+/// Returns the copy that the installer wrote, when it is as the installer wrote it.
 pub(crate) fn backup(data: &Path, path: &Path) -> Result<Option<String>, InstallError> {
     let Some(recorded) = get(data, path, BACKUP)? else {
         return Ok(None);
     };
-    Ok(read_optional(&backup_path(path))?.filter(|text| recorded == digest(text.as_bytes())))
-}
-
-/// Returns `true` when a `.bak` copy would overwrite no file of the user.
-pub(crate) fn backup_is_free(data: &Path, path: &Path) -> Result<bool, InstallError> {
-    Ok(!backup_path(path).exists() || backup(data, path)?.is_some())
+    let copy = backup_path(data, path)?;
+    if !copy.is_file() {
+        return Ok(None);
+    }
+    // As bytes: the user can put any file there.
+    let bytes = std::fs::read(&copy).map_err(io_error(&copy))?;
+    if recorded != digest(&bytes) {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(bytes).ok())
 }
 
 /// Records the file as it is at the end of the install.
