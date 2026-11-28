@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: @PACKAGE@
+PackageVersion: @VERSION@
+PackageLocale: en-US
+Publisher: InBand
+PublisherUrl: https://github.com/@OWNER@
+PackageName: InBand
+PackageUrl: https://github.com/@REPO@
+License: MIT
+LicenseUrl: https://github.com/@REPO@/blob/main/LICENSE
+ShortDescription: Local MCP message bus for Claude Code, Codex and OpenCode sessions
+Moniker: inband
+Tags:
+- agents
+- claude-code
+- codex
+- mcp
+- opencode
+ReleaseNotesUrl: https://github.com/@REPO@/releases/tag/@TAG@
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

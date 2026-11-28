@@ -39,7 +39,7 @@ jobs:
         run: cargo test --locked
 
       - name: Shell syntax
-        run: sh -n install.sh tests/install_sh.sh tests/uninstall.sh
+        run: for f in install.sh tests/*.sh packaging/*.sh; do sh -n "$f"; done
 
       # install.sh runs on Linux and macOS only; the test uses no network.
       - name: Test install.sh
