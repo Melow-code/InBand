@@ -12,6 +12,8 @@ use inband::config::EnvMap;
 use inband::hooks::{self, MailcheckState};
 use inband::install;
 use inband::opencode_cli;
+use inband::service::{self, Started};
+use inband::uninstall::UninstallOptions;
 use serde_json::Value;
 
 /// The largest hook input. A hook JSON is small: a larger input is not one.
@@ -45,6 +47,13 @@ enum Command {
         )]
         dir: Option<PathBuf>,
     },
+    /// Start the daemon in the background, with its output in daemon.log of its directory, and
+    /// return. Does nothing when a daemon already listens on its port. The logon of Windows runs
+    /// it.
+    Start {
+        #[arg(long, help = "The directory of the daemon [default: as for daemon]")]
+        dir: Option<PathBuf>,
+    },
     /// Run one hook of a client, with the hook JSON on stdin.
     Hook {
         #[arg(value_enum)]
@@ -62,8 +71,24 @@ enum Command {
             help = "This machine runs agents only: the daemon runs on another machine"
         )]
         client: bool,
-        #[arg(long, help = "Do not install the systemd user service")]
+        #[arg(
+            long,
+            help = "Do not install the service of the daemon (systemd, launchd or the Run key)"
+        )]
         no_service: bool,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Use the binary at this absolute path where it is, for a package manager: \
+                    no copy, no PATH change. A Homebrew binary is found without it"
+        )]
+        binary: Option<PathBuf>,
+    },
+    /// Remove what install added: the service, the hooks, the MCP servers, the commands and the
+    /// binary. Your own settings stay. Safe to run again.
+    Uninstall {
+        #[arg(long, help = "Also remove the data: tokens, configuration, mail, logs")]
+        purge: bool,
     },
     /// What the OpenCode plugin runs, for one session.
     Opencode {
@@ -100,7 +125,7 @@ fn read_stdin() -> Result<String, String> {
 }
 
 fn env() -> EnvMap {
-    std::env::vars().collect()
+    inband::platform::process_env()
 }
 
 /// Runs one hook with the hook JSON on stdin.
@@ -185,7 +210,7 @@ async fn opencode(session: Option<&str>, action: OpencodeAction) -> Result<ExitC
 }
 
 /// Runs the installer, then prints what it did and what the user must still do.
-async fn install(client: bool, no_service: bool) -> Result<(), String> {
+async fn install(client: bool, no_service: bool, binary: Option<PathBuf>) -> Result<(), String> {
     let env = env();
     let home = env
         .get("HOME")
@@ -195,22 +220,32 @@ async fn install(client: bool, no_service: bool) -> Result<(), String> {
     let source_binary =
         std::env::current_exe().map_err(|error| format!("cannot find this binary: {error}"))?;
     let options = install::InstallOptions {
-        home,
+        home: home.clone(),
         source_binary,
         client_only: client,
         service: !no_service,
         env: env.clone(),
+        manager: service::MANAGER,
+        binary,
     };
     let runner = install::SystemRunner {
         path: env.get("PATH").cloned(),
     };
-    let report = install::install(&options, &runner).map_err(|error| error.to_string())?;
+    let mut report = install::install(&options, &runner).map_err(|error| error.to_string())?;
     for line in &report.lines {
         println!("{line}");
     }
-    if report.port.is_some() && !no_service {
+    if report.port.is_some() && !no_service && !report.port_taken {
+        let data = install::data_dir(&home, &env);
+        let hint = service::health_hint(service::MANAGER, &report.binary, &data);
         println!("\n== Health check");
-        println!("  {}", health(&report.binary).await);
+        match health(&hint).await {
+            Ok(line) => println!("  {line}"),
+            Err(line) => {
+                println!("  FAILED: {line}");
+                report.failures.push(line);
+            }
+        }
     }
     if !report.todo.is_empty() {
         println!("\n== Still to do");
@@ -218,16 +253,90 @@ async fn install(client: bool, no_service: bool) -> Result<(), String> {
             println!("  - {item}");
         }
     }
+    match report.failures.len() {
+        0 => {}
+        count => {
+            return Err(format!(
+                "{count} step(s) failed: {}",
+                report.failures.join("; ")
+            ));
+        }
+    }
     println!("\nRestart your agents so they load InBand.");
     Ok(())
 }
 
-/// Asks the new daemon for its health: 10 tries, 0.5 s apart.
-async fn health(binary: &std::path::Path) -> String {
+/// Runs the uninstaller, then prints what it did.
+fn uninstall(purge: bool) -> Result<(), String> {
+    let env = env();
+    let home = env
+        .get("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .ok_or("no home directory: set HOME")?;
+    let runner = install::SystemRunner {
+        path: env.get("PATH").cloned(),
+    };
+    let options = UninstallOptions {
+        home,
+        env,
+        purge,
+        current_exe: std::env::current_exe().ok(),
+        manager: service::MANAGER,
+    };
+    let report = inband::uninstall::uninstall(&options, &runner);
+    for line in &report.lines {
+        println!("{line}");
+    }
+    if !report.todo.is_empty() {
+        println!("\n== Still to do");
+        for item in &report.todo {
+            println!("  - {item}");
+        }
+    }
+    match report.failures.len() {
+        0 => {
+            println!("\nInBand is removed. Restart your agents.");
+            Ok(())
+        }
+        count => Err(format!(
+            "{count} step(s) failed: {}",
+            report.failures.join("; ")
+        )),
+    }
+}
+
+/// Starts the daemon in the background, see [`service::start`].
+fn start(dir: Option<PathBuf>) -> Result<(), String> {
+    let data = dir
+        .or_else(|| inband::daemon::default_directory(&env()))
+        .ok_or("no home directory: set HOME")?;
+    let binary =
+        std::env::current_exe().map_err(|error| format!("cannot find this binary: {error}"))?;
+    match service::start(&binary, &data)
+        .map_err(|error| format!("cannot start the daemon in {}: {error}", data.display()))?
+    {
+        Started::Spawned(id) => println!(
+            "daemon started ({id}), its log is {}",
+            data.join(service::DAEMON_LOG).display()
+        ),
+        Started::Running(port) => {
+            println!(
+                "a program already listens on 127.0.0.1:{port}, usually the daemon: nothing started"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Asks the new daemon for its health: 10 tries, 0.5 s apart. `hint` says where to look when it
+/// does not answer. An answer of another version is an error: the daemon did not restart.
+async fn health(hint: &str) -> Result<String, String> {
     let daemon = match Client::from_env("admin", env()) {
         Ok(daemon) => daemon,
-        Err(error) => return format!("cannot check: {error}"),
+        Err(error) => return Ok(format!("cannot check: {error}")),
     };
+    let mut other = None;
     for _ in 0..10 {
         if let Ok(reply) = daemon
             .request(
@@ -240,14 +349,20 @@ async fn health(binary: &std::path::Path) -> String {
             .await
             && reply["ok"] == true
         {
-            return "the daemon answers".to_owned();
+            match service::other_version(&reply) {
+                None => return Ok("the daemon answers".to_owned()),
+                Some(version) => other = Some(version),
+            }
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
-    format!(
-        "the daemon does not answer. Look at: journalctl --user -u inband -n 30, or run {} daemon",
-        binary.display()
-    )
+    match other {
+        Some(version) => Err(format!(
+            "the daemon that answers has another version ({version}): it did NOT restart. Look at: \
+             {hint}"
+        )),
+        None => Ok(format!("the daemon does not answer. Look at: {hint}")),
+    }
 }
 
 fn main() -> ExitCode {
@@ -268,9 +383,15 @@ fn main() -> ExitCode {
             .map(|()| ExitCode::SUCCESS)
             .map_err(|error| error.to_string()),
         Command::Hook { client } => runtime.block_on(hook(client)).map(|()| ExitCode::SUCCESS),
-        Command::Install { client, no_service } => runtime
-            .block_on(install(client, no_service))
+        Command::Start { dir } => start(dir).map(|()| ExitCode::SUCCESS),
+        Command::Install {
+            client,
+            no_service,
+            binary,
+        } => runtime
+            .block_on(install(client, no_service, binary))
             .map(|()| ExitCode::SUCCESS),
+        Command::Uninstall { purge } => uninstall(purge).map(|()| ExitCode::SUCCESS),
         Command::Shim { codex } => runtime
             .block_on(inband::shim::run(codex))
             .map(|()| ExitCode::SUCCESS),

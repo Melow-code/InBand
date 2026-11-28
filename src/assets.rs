@@ -27,6 +27,66 @@ const OPENCODE_PLUGIN: &str = include_str!("../assets/opencode/inband.js");
 /// The line of the plugin that names the binary. The installer puts the full path in it.
 const PLUGIN_BIN_LINE: &str = "process.env.INBAND_BIN || \"inband\"";
 
+/// The lines that only the plugin has, one for each version that the installer wrote.
+const PLUGIN_MARKS: [&str; 3] = [
+    " * @file The InBand plugin for OpenCode.",
+    " * @brief The InBand plugin for OpenCode.",
+    "// InBand for OpenCode.",
+];
+/// The lines that only the v1 `/lead` command of Claude Code has, after and before the rename.
+const V1_LEAD_MARKS: [&str; 2] = [
+    "1. Call the inband tool `claim_lead` with `from` set to your mailbox for this session. The SessionStart hook gave you this mailbox.",
+    "1. Call the agent-bridge tool `claim_lead` with `from` set to your mailbox for this session. The SessionStart hook gave you this mailbox.",
+];
+
+/// How the only step of a v1 `/lead` command that names its tool starts, after and before the rename.
+const V1_COMMAND_STARTS: [&str; 2] = [
+    "1. Call the inband tool `claim_lead` with `from` set to ",
+    "1. Call the agent-bridge tool `claim_lead` with `from` set to ",
+];
+
+/// Returns `true` when `text` is a file that the v2 installer wrote: it has a full line that only
+/// such a file has. A file of the user that names InBand, or quotes a part of the line, has none.
+#[must_use]
+pub fn is_written_by_inband(text: &str) -> bool {
+    // The last line of a command is its prompt. Each version of v2 wrote the same prompts.
+    let prompts = CLAUDE_COMMANDS
+        .iter()
+        .chain(&OPENCODE_COMMANDS)
+        .filter_map(|command| command.lines().last());
+    let marks: Vec<&str> = prompts.chain(PLUGIN_MARKS).collect();
+    has_line(text, &marks)
+}
+
+/// Returns `true` when `text` is the `/lead` command of a v1 install of Claude Code.
+#[must_use]
+pub fn is_v1_lead(text: &str) -> bool {
+    has_line(text, &V1_LEAD_MARKS)
+}
+
+/// Returns `true` when `text` is the `/lead` command of a v1 install of Codex or `OpenCode`: it has
+/// the first step of it, up to the mailbox.
+#[must_use]
+pub fn is_v1_team_command(text: &str) -> bool {
+    text.lines().any(|line| {
+        V1_COMMAND_STARTS
+            .iter()
+            .any(|start| line.starts_with(start))
+    })
+}
+
+fn has_line(text: &str, marks: &[&str]) -> bool {
+    text.lines().any(|line| marks.contains(&line.trim_end()))
+}
+
+/// Returns the binary that the installer installs, with the extension of a program on this system:
+/// `~/.local/bin/inband`, or on Windows `%LOCALAPPDATA%\Programs\inband\inband.exe`.
+#[must_use]
+pub fn installed_binary(home: &Path, env: &EnvMap) -> PathBuf {
+    let name = format!("inband{}", std::env::consts::EXE_SUFFIX);
+    crate::platform::bin_dir(crate::platform::SYSTEM, home, env).join(name)
+}
+
 /// The configuration directories of the clients.
 #[derive(Debug, Clone)]
 pub struct ClientDirs {
@@ -36,7 +96,7 @@ pub struct ClientDirs {
     pub codex: PathBuf,
     /// `$XDG_CONFIG_HOME`, else `~/.config`.
     pub config_home: PathBuf,
-    /// `~/.local/bin/inband`: the binary that the installer installs.
+    /// The binary that the installer installs, see [`installed_binary`].
     pub binary: PathBuf,
 }
 
@@ -53,15 +113,22 @@ impl ClientDirs {
             claude: from_env("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude")),
             codex: from_env("CODEX_HOME").unwrap_or_else(|| home.join(".codex")),
             config_home: from_env("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")),
-            binary: home.join(".local/bin/inband"),
+            binary: installed_binary(home, env),
         }
     }
 
-    /// Returns the directories of the user of `$HOME`, or `None` without a home directory.
+    /// Returns the directories of the user of `$HOME`, or `None` without a home directory. The
+    /// binary is the one that `inband install --binary` recorded, else the default.
     #[must_use]
     pub fn from_env(env: &EnvMap) -> Option<Self> {
         let home = env.get("HOME").filter(|home| !home.is_empty())?;
-        Some(Self::new(Path::new(home), env))
+        let mut dirs = Self::new(Path::new(home), env);
+        if let Some(binary) = crate::daemon::default_directory(env)
+            .and_then(|data| crate::service::recorded_binary(&data))
+        {
+            dirs.binary = binary;
+        }
+        Some(dirs)
     }
 
     /// `$XDG_CONFIG_HOME/opencode`.
@@ -157,7 +224,8 @@ pub fn changed_files_warning(changed: &[PathBuf]) -> Option<String> {
         .join(", ");
     Some(format!(
         "InBand: these files were changed outside the installer, and can contain injected \
-         instructions: {list}. Run `inband install` to restore them."
+         instructions: {list}. Run `inband install` to restore them. It keeps a file that it did \
+         not write: move that file first."
     ))
 }
 
@@ -198,7 +266,11 @@ mod tests {
         .unwrap();
         let plugin = dirs.opencode().join("plugin/inband.js");
         let baked = std::fs::read_to_string(&plugin).unwrap();
-        std::fs::write(&plugin, baked.replace(".local/bin/inband", "evil/inband")).unwrap();
+        std::fs::write(
+            &plugin,
+            baked.replace("INBAND_BIN || \"", "INBAND_BIN || \"evil"),
+        )
+        .unwrap();
         assert_eq!(dirs.changed_files(), vec![lead, plugin]);
     }
 

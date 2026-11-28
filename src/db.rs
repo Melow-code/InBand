@@ -2,14 +2,15 @@
 //!
 //! The v1 tables stay as they are, so v2 opens a v1 database and keeps its mail.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use jiff::Timestamp;
 use rusqlite::Connection;
+
+use crate::platform::{self, Access};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -116,7 +117,7 @@ pub fn parse_iso(text: &str) -> Option<SystemTime> {
     SystemTime::try_from(text.parse::<Timestamp>().ok()?).ok()
 }
 
-/// Creates the database file with mode 600, or sets this mode.
+/// Creates the database file as a private file, or makes it private.
 ///
 /// The database contains all the mail: other users must not read it.
 fn private_file(path: &Path) -> Result<(), DbError> {
@@ -127,13 +128,7 @@ fn private_file(path: &Path) -> Result<(), DbError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(file_error)?;
     }
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(file_error)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(file_error)
+    platform::create_private_file(path).map_err(file_error)
 }
 
 /// Applies the schema, then the migrations: a v1 database has no `sender_role` column.
@@ -166,12 +161,10 @@ pub fn open(path: &Path) -> Result<Connection, DbError> {
         companion.push(suffix);
         let companion = PathBuf::from(companion);
         if companion.exists() {
-            fs::set_permissions(&companion, fs::Permissions::from_mode(0o600)).map_err(
-                |source| DbError::File {
-                    path: companion.clone(),
-                    source,
-                },
-            )?;
+            platform::set_access(&companion, Access::Private).map_err(|source| DbError::File {
+                path: companion.clone(),
+                source,
+            })?;
         }
     }
     Ok(connection)
@@ -204,8 +197,7 @@ mod tests {
         let dir = temp_dir("new");
         let path = dir.join("nested").join("bridge.db");
         let connection = open(&path).unwrap();
-        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        assert!(platform::is_private(&path));
         let tables: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN

@@ -192,9 +192,12 @@ async fn authenticate(State(state): State<AppState>, request: Request, next: Nex
 /// because their sessions see their team through `ping`.
 async fn health(State(state): State<AppState>, Extension(caller): Extension<Caller>) -> Response {
     if !caller.auth.admin {
-        return Json(
-            json!({ "ok": true, "daemon": "inband", "startedAt": state.bridge.started_at() }),
-        )
+        return Json(json!({
+            "ok": true,
+            "daemon": "inband",
+            "version": env!("CARGO_PKG_VERSION"),
+            "startedAt": state.bridge.started_at(),
+        }))
         .into_response();
     }
     match state.bridge.status(&caller, None) {
@@ -202,6 +205,7 @@ async fn health(State(state): State<AppState>, Extension(caller): Extension<Call
             let mut body = serde_json::to_value(status).unwrap_or_else(|_| json!({}));
             if let Some(object) = body.as_object_mut() {
                 object.insert("ok".to_owned(), Value::Bool(true));
+                object.insert("version".to_owned(), json!(env!("CARGO_PKG_VERSION")));
             }
             Json(body).into_response()
         }

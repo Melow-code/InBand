@@ -3,25 +3,17 @@
 //! Before the rename to InBand, the variables started with `AGENT_BRIDGE_`. These names still work.
 
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::config::EnvMap;
+use crate::platform;
 
 const LEGACY_PREFIX: &str = "AGENT_BRIDGE_";
 const PREFIX: &str = "INBAND_";
-/// The token file, relative to the home directory.
-const CURRENT_FILE: &str = ".local/share/mcp-servers/inband/tokens.env";
-/// The token file before the rename, relative to the home directory.
+/// The token file, in the data directory.
+const FILE_NAME: &str = "tokens.env";
+/// The token file before the rename, relative to the home directory. Only Linux had it.
 const LEGACY_FILE: &str = ".local/share/mcp-servers/agent-bridge/tokens.env";
-/// The permission bits of the group and of the other users.
-const GROUP_OTHER_BITS: u32 = 0o077;
-
-/// Returns `true` when only the owner of a file can read and write it.
-#[must_use]
-pub fn is_private_mode(mode: u32) -> bool {
-    mode & GROUP_OTHER_BITS == 0
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum TokensError {
@@ -66,7 +58,7 @@ fn default_token_file(env: &EnvMap, exists: impl Fn(&Path) -> bool) -> Option<Pa
         return Some(PathBuf::from(path));
     }
     let home = Path::new(env.get("HOME").filter(|home| !home.is_empty())?);
-    let current = home.join(CURRENT_FILE);
+    let current = platform::data_dir(platform::SYSTEM, home, env).join(FILE_NAME);
     let legacy = home.join(LEGACY_FILE);
     Some(if exists(&current) || !exists(&legacy) {
         current
@@ -124,8 +116,7 @@ pub fn load_token_env_file(env: &mut EnvMap) -> Result<LoadOutcome, TokensError>
         }
         Err(source) => return Err(TokensError::Read { path, source }),
     };
-    let private =
-        std::fs::metadata(&path).is_ok_and(|meta| is_private_mode(meta.permissions().mode()));
+    let private = platform::is_private(&path);
     read_token_lines(&text, env);
     apply_legacy_env(env);
     Ok(LoadOutcome::Loaded { path, private })
@@ -152,6 +143,7 @@ pub fn client_token<'a>(client_id: &str, env: &'a EnvMap) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::Access;
 
     fn env(pairs: &[(&str, &str)]) -> EnvMap {
         pairs
@@ -198,21 +190,16 @@ mod tests {
     #[test]
     fn chooses_the_token_file() {
         let home = env(&[("HOME", "/h")]);
+        let current = platform::data_dir(platform::SYSTEM, Path::new("/h"), &home).join(FILE_NAME);
         let none = |_: &Path| false;
-        assert_eq!(
-            default_token_file(&home, none),
-            Some(PathBuf::from("/h").join(CURRENT_FILE))
-        );
+        assert_eq!(default_token_file(&home, none), Some(current.clone()));
         let only_legacy = |path: &Path| path.ends_with(LEGACY_FILE);
         assert_eq!(
             default_token_file(&home, only_legacy),
             Some(PathBuf::from("/h").join(LEGACY_FILE))
         );
         let both = |_: &Path| true;
-        assert_eq!(
-            default_token_file(&home, both),
-            Some(PathBuf::from("/h").join(CURRENT_FILE))
-        );
+        assert_eq!(default_token_file(&home, both), Some(current));
         let explicit = env(&[("HOME", "/h"), ("INBAND_TOKENS_FILE", "/x/t.env")]);
         assert_eq!(
             default_token_file(&explicit, none),
@@ -227,20 +214,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("tokens.env");
         std::fs::write(&file, "INBAND_CLAUDE_TOKEN=abc\n").unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // Windows has no file mode that opens a file to other users.
+        #[cfg(unix)]
+        {
+            platform::set_access(&file, Access::Readable).unwrap();
+            let mut values = env(&[("INBAND_TOKENS_FILE", file.to_str().unwrap())]);
+            assert_eq!(
+                load_token_env_file(&mut values).unwrap(),
+                LoadOutcome::Loaded {
+                    path: file.clone(),
+                    private: false
+                }
+            );
+        }
 
-        let mut values = env(&[("INBAND_TOKENS_FILE", file.to_str().unwrap())]);
-        let outcome = load_token_env_file(&mut values).unwrap();
-        assert_eq!(
-            outcome,
-            LoadOutcome::Loaded {
-                path: file.clone(),
-                private: false
-            }
-        );
-        assert_eq!(client_token("claude", &values), Some("abc"));
-
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        platform::set_access(&file, Access::Private).unwrap();
         let mut values = env(&[("INBAND_TOKENS_FILE", file.to_str().unwrap())]);
         assert_eq!(
             load_token_env_file(&mut values).unwrap(),
@@ -249,6 +237,7 @@ mod tests {
                 private: true
             }
         );
+        assert_eq!(client_token("claude", &values), Some("abc"));
 
         let missing = dir.join("absent.env");
         let mut values = env(&[("INBAND_TOKENS_FILE", missing.to_str().unwrap())]);

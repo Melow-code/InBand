@@ -18,10 +18,14 @@ pub mod install;
 pub mod mcp;
 pub mod opencode_cli;
 pub mod opencode_session;
+pub mod platform;
 pub mod protocol;
+mod record;
 pub mod sanitize;
+pub mod service;
 pub mod shim;
 #[cfg(test)]
 pub mod test_support;
 pub mod tokens;
+pub mod uninstall;
 pub mod wake;

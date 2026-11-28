@@ -7,13 +7,25 @@ on:
 permissions:
   contents: read
 
+# A newer push to a branch makes the older run useless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-      # rustup is preinstalled on the runner and reads rust-toolchain.toml.
+      # rustup is preinstalled on the runners and reads rust-toolchain.toml.
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
@@ -27,9 +39,45 @@ jobs:
         run: cargo test --locked
 
       - name: Shell syntax
-        run: sh -n install.sh
+        run: for f in install.sh tests/*.sh packaging/*.sh; do sh -n "$f"; done
+
+      # install.sh runs on Linux and macOS only; the test uses no network.
+      - name: Test install.sh
+        if: runner.os != 'Windows'
+        run: sh tests/install_sh.sh
+
+      # A real install, then a real uninstall, on a machine that is thrown away.
+      - name: Test uninstall
+        run: |
+          cargo build --locked
+          sh tests/uninstall.sh "$PWD/target/debug/inband"
+
+  audit:
+    # The dependencies are the same on all systems: one check is sufficient.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
 
       - name: Audit dependencies
         run: |
           cargo install cargo-audit --locked
           cargo audit --deny warnings
+
+  # The ruleset of main requires one check with the name `test`. It passes only when all the jobs
+  # above pass: a job that fails, stops or does not run makes it fail.
+  required:
+    name: test
+    needs: [test, audit]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the results
+        env:
+          TEST: ${{ needs.test.result }}
+          AUDIT: ${{ needs.audit.result }}
+        run: |
+          echo "test: $TEST, audit: $AUDIT"
+          [ "$TEST" = success ] && [ "$AUDIT" = success ]

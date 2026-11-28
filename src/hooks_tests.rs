@@ -1,5 +1,3 @@
-use std::os::unix::fs::PermissionsExt;
-
 use serde_json::{Value, json};
 
 use super::*;
@@ -280,11 +278,7 @@ fn mailchecks_are_spaced_per_mailbox() {
     assert!(state.due("claude-a-0001"));
     assert!(!state.due("claude-a-0001"));
     assert!(state.due("claude-b-0002"));
-    let mode = std::fs::metadata(dir.join("inband"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o700);
+    assert!(crate::platform::is_private(&dir.join("inband")));
 }
 
 /// Installs the InBand files of a temporary home, as the installer writes them.

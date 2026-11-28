@@ -44,23 +44,37 @@ flowchart LR
 
 ## Install
 
-Linux, x86_64 or ARM64.
+**Linux and macOS** (x86_64 or ARM64):
 
 ```sh
-git clone https://github.com/Melow-code/InBand
-cd InBand
-./install.sh
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/Melow-code/InBand/releases/latest/download/install.sh | sh
 ```
 
-With Rust installed, `install.sh` builds InBand. Without it, it downloads the
-static binary of the latest release and checks its SHA-256. Then it runs
-`inband install`, which:
+It downloads the binary of the latest release, checks its SHA-256 and runs
+`inband install`. From a checkout (`git clone https://github.com/Melow-code/InBand`),
+`./install.sh` builds InBand with Rust instead.
 
-- installs `~/.local/bin/inband`, and the tokens and the config in
-  `~/.local/share/mcp-servers/inband`;
+**Windows**: run `InBand-Setup.exe` from the
+[latest release](https://github.com/Melow-code/InBand/releases/latest). It does
+not need administrator rights. The file is not signed yet, so SmartScreen can
+show a warning.
+
+`inband install`:
+
+- installs the binary (`~/.local/bin/inband`, or
+  `%LOCALAPPDATA%\Programs\inband` on Windows), and the tokens and the config
+  (`~/.local/share/mcp-servers/inband`, or `%LOCALAPPDATA%\inband`);
 - connects every client it finds: hooks, MCP server or plugin, and the team
-  commands;
-- starts the daemon as a systemd user service.
+  commands. Your settings files keep their order and their format;
+- starts the daemon and starts it again at login: a systemd user service on
+  Linux, a launchd agent on macOS, a Run key on Windows.
+
+To remove InBand: the Apps list on Windows, or `inband uninstall` on the other
+systems. Your data stays; `inband uninstall --purge` removes it too.
+
+To check a file of a release:
+`gh attestation verify <file> --repo Melow-code/InBand`. The SHA-256 sums only
+detect a broken download.
 
 It is safe to run again, and it migrates a v1 install. Then:
 

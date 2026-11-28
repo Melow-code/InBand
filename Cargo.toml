@@ -1,6 +1,6 @@
 [package]
 name = "inband"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 description = "Local MCP message bus for Claude Code, Codex and OpenCode sessions"
 license = "MIT"
@@ -24,7 +24,7 @@ rmcp = { version = "3.11.0", features = ["server", "transport-io", "transport-st
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 schemars = "1.2.2"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = { version = "1.0.151", features = ["preserve_order"] }
 sha2 = "0.11.0"
 subtle = "2.6.1"
 thiserror = "2.0.21"
@@ -38,3 +38,6 @@ tower = { version = "0.5.3", features = ["util"] }
 
 [profile.release]
 strip = true
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }

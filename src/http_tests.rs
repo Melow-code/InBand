@@ -70,9 +70,11 @@ async fn health_is_full_for_the_admin_and_minimal_for_others() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(full["ok"], true);
     assert_eq!(full["agents"][0]["name"], "claude-api-a1b2");
+    assert_eq!(full["version"], env!("CARGO_PKG_VERSION"));
     let (status, minimal) = call(&app, bearer("GET", "/health", CLAUDE, None)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(minimal["ok"], true);
+    assert_eq!(minimal["version"], env!("CARGO_PKG_VERSION"));
     assert!(minimal.get("agents").is_none(), "{minimal}");
 }
 

@@ -1,5 +1,4 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::time::Instant;
 
 use serde_json::Value;
@@ -25,7 +24,7 @@ fn install_dir(name: &str, config: &str, tokens: &str) -> PathBuf {
     fs::write(dir.join("config.json"), config).unwrap();
     let token_file = dir.join("tokens.env");
     fs::write(&token_file, tokens).unwrap();
-    fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
+    platform::set_access(&token_file, platform::Access::Private).unwrap();
     dir
 }
 
@@ -111,11 +110,7 @@ async fn serves_the_install_directory_and_stops_within_the_grace() {
     );
     poll.abort();
 
-    let mode = fs::metadata(dir.join("bridge.db"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
+    assert!(platform::is_private(&dir.join("bridge.db")));
 }
 
 #[tokio::test]
@@ -156,4 +151,38 @@ async fn refuses_to_start_without_a_safe_setup() {
         bind(&options(&open, grace), unflagged).await,
         Err(DaemonError::Bind(_))
     ));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_secrets_become_private_to_the_user() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = install_dir("secrets", "{}", "INBAND_TOKEN=x\n");
+    let tokens = dir.join("tokens.env");
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let set = |path: &Path, mode: u32| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set(&dir, 0o755);
+    set(&tokens, 0o644);
+    assert_eq!(
+        make_secrets_private(&dir, Some(&tokens)),
+        [dir.clone(), tokens.clone()]
+    );
+    assert_eq!((mode(&dir), mode(&tokens)), (0o700, 0o600));
+    // A private file stays as it is, also with fewer rights.
+    set(&tokens, 0o400);
+    assert_eq!(
+        make_secrets_private(&dir, Some(&tokens)),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(mode(&tokens), 0o400);
+    // A missing token file is not an error.
+    let missing = dir.join("absent.env");
+    assert_eq!(
+        make_secrets_private(&dir, Some(&missing)),
+        Vec::<PathBuf>::new()
+    );
+    fs::remove_dir_all(&dir).unwrap();
 }

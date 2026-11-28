@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 use crate::client::Client;
 use crate::config::EnvMap;
 use crate::hooks::{claude_mailbox, mailbox_directory};
+use crate::platform;
 
 /// The time of one long poll. The daemon limits a long poll to 300 s.
 const POLL_SECONDS: u64 = 290;
@@ -524,12 +525,14 @@ fn refuse_discover(line: &str) -> Option<String> {
 ///
 /// Returns an error outside Claude Code, or when the transport fails.
 pub async fn run(codex: bool) -> Result<(), String> {
-    let env: EnvMap = std::env::vars().collect();
+    let env = platform::process_env();
     let shim = if codex {
         let client = Client::from_env("codex", env).map_err(|error| error.to_string())?;
         Shim::codex(Arc::new(client))
     } else {
-        let registry = ClaudeRegistry::from_env(&env, std::os::unix::process::parent_id())?;
+        let parent =
+            platform::parent_process_id().ok_or("cannot find the process of Claude Code")?;
+        let registry = ClaudeRegistry::from_env(&env, parent)?;
         let client = Client::from_env("claude", env).map_err(|error| error.to_string())?;
         Shim::new(Arc::new(client), Arc::new(registry))
     };

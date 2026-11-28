@@ -1,67 +1,321 @@
 name: Release
 
-# A tag v* builds static Linux binaries (musl) for x86_64 and ARM64, so they run on any
-# distribution, and attaches them with their SHA-256 sums to the GitHub release of the tag.
+# A tag v* builds the binaries of the three systems, the Windows installer, the Homebrew formula
+# and the winget manifests, tests them, and attaches the files to the GitHub release of the tag.
+# A run by hand does the same without the release. The formula and the manifests are artifacts of
+# the run: nothing is submitted.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      # v0.0.0-test* are tags to test this workflow.
+      - name: Check the tag
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          tag="v$version"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag=$GITHUB_REF_NAME
+            case "$tag" in
+              "v$version" | "v$version"-* | v0.0.0-test*) ;;
+              *) echo "the tag $tag is not the version $version of Cargo.toml" >&2; exit 1 ;;
+            esac
+          fi
+          # The last step refuses too. Here, it costs no build.
+          if [ "$GITHUB_REF_TYPE" = tag ] \
+            && [ "$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)" = false ]; then
+            echo "the release $tag is already published" >&2
+            exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+
+  # Linux: static binaries (musl), which run on any distribution. Windows: the C runtime is in the
+  # binary.
   build:
+    needs: version
     strategy:
       matrix:
         include:
           - runner: ubuntu-24.04
-            arch: x86_64
+            target: x86_64-unknown-linux-musl
+            archive: inband-x86_64-linux.tar.gz
           - runner: ubuntu-24.04-arm
-            arch: aarch64
+            target: aarch64-unknown-linux-musl
+            archive: inband-aarch64-linux.tar.gz
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+            archive: inband-aarch64-macos.tar.gz
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: inband-x86_64-macos.tar.gz
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: inband-x86_64-windows.zip
+            rustflags: -C target-feature=+crt-static
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-      - name: Install the toolchain and musl
+      - name: Install musl
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
+
+      - name: Install the toolchain
+        run: |
           rustup show active-toolchain || rustup toolchain install
-          rustup target add ${{ matrix.arch }}-unknown-linux-musl
+          rustup target add ${{ matrix.target }}
 
       - name: Test
         run: cargo test --locked
 
       - name: Build
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: |
-          cargo build --release --locked --target ${{ matrix.arch }}-unknown-linux-musl
-          bin=target/${{ matrix.arch }}-unknown-linux-musl/release/inband
-          "$bin" --version
-          tar -czf inband-${{ matrix.arch }}-linux.tar.gz -C "$(dirname "$bin")" inband
+          cargo build --release --locked --target ${{ matrix.target }}
+          mkdir dist
+          cp target/${{ matrix.target }}/release/inband${{ runner.os == 'Windows' && '.exe' || '' }} dist/
+          dist/inband --version
 
-      - uses: actions/upload-artifact@v4
+      - name: Sign the Windows binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: packaging/windows/sign.ps1 dist/inband.exe
+
+      - name: Pack
+        run: |
+          cd dist
+          case "$RUNNER_OS" in
+            Windows) 7z a ../${{ matrix.archive }} inband.exe ;;
+            *) tar -czf ../${{ matrix.archive }} inband ;;
+          esac
+
+      - name: Install Inno Setup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: packaging/windows/setup_inno.ps1
+
+      # Inno Setup signs the setup and its uninstaller while it builds.
+      - name: Build and sign the Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: packaging/windows/build.ps1 dist/inband.exe ${{ needs.version.outputs.version }}
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: inband-${{ matrix.arch }}
-          path: inband-${{ matrix.arch }}-linux.tar.gz
+          name: build-${{ matrix.target }}
+          path: |
+            ${{ matrix.archive }}
+            InBand-Setup.exe
           if-no-files-found: error
 
-  release:
-    needs: build
+  # The files of the release, and the manifests that name their SHA-256.
+  bundle:
+    needs: [version, build]
     runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: build-*
+          merge-multiple: true
+          path: release
+
+      - name: Write the sums and the manifests
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cp install.sh release/
+          (cd release && sha256sum inband-*.tar.gz inband-*.zip InBand-Setup.exe install.sh >SHA256SUMS && cat SHA256SUMS)
+          sh packaging/render.sh release manifests "$GITHUB_REPOSITORY" "$TAG" "$VERSION"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release
+          path: release
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: homebrew
+          path: manifests/homebrew
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: winget
+          path: manifests/winget
+          if-no-files-found: error
+
+  # The files as a user gets them.
+  verify:
+    needs: [version, bundle]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            archive: inband-x86_64-linux.tar.gz
+          - runner: ubuntu-24.04-arm
+            archive: inband-aarch64-linux.tar.gz
+          - runner: macos-latest
+            archive: inband-aarch64-macos.tar.gz
+          - runner: macos-15-intel
+            archive: inband-x86_64-macos.tar.gz
+          - runner: windows-latest
+            archive: inband-x86_64-windows.zip
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release
+          path: release
+
+      - name: Check the sums
+        working-directory: release
+        run: if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS; else shasum -a 256 -c SHA256SUMS; fi
+
+      - name: Run the binary of the archive
+        run: |
+          mkdir bin
+          case "${{ matrix.archive }}" in
+            *.zip) 7z x -obin release/${{ matrix.archive }} ;;
+            *) tar -xzf release/${{ matrix.archive }} -C bin ;;
+          esac
+          ls -l bin
+          file bin/inband* || true
+          [ "$(bin/inband --version)" = "inband $VERSION" ]
+
+      - name: Run the static binary on another distribution
+        if: runner.os == 'Linux'
+        run: docker run --rm -v "$PWD/bin:/inband:ro" alpine:3 /inband/inband --version
+
+      - name: Install with install.sh
+        if: runner.os != 'Windows'
+        run: |
+          home=$(mktemp -d)
+          (cd / && HOME="$home" INBAND_BASE_URL="file://$GITHUB_WORKSPACE/release" \
+            sh -s -- --no-service <"$GITHUB_WORKSPACE/release/install.sh")
+          [ "$("$home/.local/bin/inband" --version)" = "inband $VERSION" ]
+          HOME="$home" "$home/.local/bin/inband" uninstall --purge
+          rm -rf "$home"
+
+      - name: Install and uninstall the binary
+        run: sh tests/uninstall.sh "$PWD/bin/inband"
+
+      - name: Install the Homebrew formula
+        if: runner.os == 'macOS'
+        run: sh tests/brew.sh release "$VERSION"
+
+      - name: Install and uninstall with the Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: tests/windows_setup.ps1 "$PWD\release\InBand-Setup.exe" $env:VERSION
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: runner.os == 'Windows'
+        with:
+          name: winget
+          path: winget
+
+      - name: Validate the winget manifests
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+            Write-Output '::warning::winget is not on this runner: the manifests are not validated'
+            exit 0
+          }
+          winget validate --manifest winget --disable-interactivity
+
+  publish:
+    needs: [version, verify]
+    # A public repository publishes no test tag.
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag'
+      && (github.event.repository.private || !startsWith(github.ref_name, 'v0.0.0-test'))
+    runs-on: ubuntu-24.04
+    # Two runs of one tag do not publish at the same time.
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          merge-multiple: true
+          name: release
+          path: release
 
+      # A signed statement that this workflow built the files: `gh attestation verify <file> --repo
+      # Melow-code/InBand`. Not for a private repository: its plan may have no attestations.
+      - name: Attest the files
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*
+
+      # The files of a published release never change. A draft is a run that failed: it starts again.
+      # A draft until all files are there: the download links name the latest release.
       - name: Publish
+        working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
-          sha256sum inband-*-linux.tar.gz > SHA256SUMS
-          cat SHA256SUMS
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
-          gh release upload "$TAG" inband-*-linux.tar.gz SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+          prerelease=
+          case "$TAG" in *-*) prerelease=--prerelease ;; esac
+          # Only a clear "not found" makes a release: GitHub allows a second draft of one tag.
+          if ! draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>"$RUNNER_TEMP/view"); then
+            cat "$RUNNER_TEMP/view" >&2
+            [ "$(cat "$RUNNER_TEMP/view")" = "release not found" ]
+            draft=none
+          fi
+          case "$draft" in
+            false) echo "the release $TAG is already published: make a new version" >&2; exit 1 ;;
+            true) gh release upload "$TAG" ./* --clobber ;;
+            none)
+              gh release create "$TAG" --verify-tag --draft --title "$TAG" --generate-notes $prerelease
+              gh release upload "$TAG" ./*
+              ;;
+            *) echo "the state of the release $TAG is not clear: $draft" >&2; exit 1 ;;
+          esac
+          gh release edit "$TAG" --draft=false

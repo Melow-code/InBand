@@ -15,6 +15,7 @@ use crate::assets::{ClientDirs, changed_files_warning};
 use crate::client::{Client, ClientError};
 use crate::codex_session;
 use crate::config::EnvMap;
+use crate::platform;
 use crate::protocol::identity_text;
 
 /// The longest request of a hook: a hook must never hold a session back.
@@ -385,8 +386,15 @@ impl MailcheckState {
         let non_empty = |name: &str| env.get(name).filter(|value| !value.is_empty());
         let directory = non_empty("XDG_RUNTIME_DIR")
             .map(|dir| Path::new(dir).join("inband"))
-            .or_else(|| non_empty("HOME").map(|home| Path::new(home).join(".cache/inband")));
+            .or_else(|| {
+                non_empty("HOME").map(|home| Path::new(home).join(".cache").join("inband"))
+            });
         Self { directory }
+    }
+
+    /// The directory of the reminder times.
+    pub(crate) fn into_directory(self) -> Option<PathBuf> {
+        self.directory
     }
 
     /// Returns a state without a limit, for the tests.
@@ -410,20 +418,11 @@ impl MailcheckState {
         if last.is_some_and(|last| now.saturating_sub(last) < MAILCHECK_SECONDS) {
             return false;
         }
-        if create_private_dir(directory).is_ok() {
+        if platform::create_private_dir(directory).is_ok() {
             let _ = std::fs::write(&stamp, format!("{now}\n"));
         }
         true
     }
-}
-
-fn create_private_dir(directory: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(directory)?;
-    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
 }
 
 #[cfg(test)]
