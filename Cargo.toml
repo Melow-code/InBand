@@ -1,6 +1,6 @@
 [package]
 name = "inband"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 description = "Local MCP message bus for Claude Code, Codex and OpenCode sessions"
 license = "MIT"
