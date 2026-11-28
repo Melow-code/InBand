@@ -324,6 +324,10 @@ The result is TOON: `agents[N]{fields}:` names the columns, then one line per ag
     }
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the tool_handler macro generates these trait methods"
+)]
 #[tool_handler]
 impl ServerHandler for InbandMcp {
     /// Accepts the MCP versions up to 2025-11-25, which the clients of InBand use.

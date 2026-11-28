@@ -1,0 +1,2 @@
+# Windows must get the same line ends as Linux and macOS.
+* text=auto eol=lf

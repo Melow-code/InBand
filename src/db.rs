@@ -8,6 +8,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use jiff::Timestamp;
 use rusqlite::Connection;
 
 #[derive(Debug, thiserror::Error)]
@@ -103,7 +104,16 @@ pub fn iso_now() -> String {
 /// Returns a time in the ISO 8601 format of v1.
 #[must_use]
 pub fn iso(time: SystemTime) -> String {
-    humantime::format_rfc3339_millis(time).to_string()
+    // Only a clock outside the years -9999 to 9999 fails here.
+    let timestamp = Timestamp::try_from(time).unwrap_or(Timestamp::MAX);
+    // The queries compare these texts: all of them need the same number of digits.
+    format!("{timestamp:.3}")
+}
+
+/// Reads a time in the ISO 8601 format, or returns `None` when the text is not a time.
+#[must_use]
+pub fn parse_iso(text: &str) -> Option<SystemTime> {
+    SystemTime::try_from(text.parse::<Timestamp>().ok()?).ok()
 }
 
 /// Creates the database file with mode 600, or sets this mode.
@@ -240,5 +250,17 @@ mod tests {
     fn timestamps_use_the_v1_format() {
         let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_790_000_000_123);
         assert_eq!(iso(time), "2026-09-21T14:13:20.123Z");
+        assert_eq!(parse_iso("2026-09-21T14:13:20.123Z"), Some(time));
+        let whole_second = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_790_000_000);
+        assert_eq!(iso(whole_second), "2026-09-21T14:13:20.000Z");
+        assert_eq!(parse_iso("yesterday"), None);
+    }
+
+    /// A row that v1 or an earlier v2 wrote with humantime reads back to the same time.
+    #[test]
+    fn reads_times_written_by_humantime() {
+        let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_759_356_479_392);
+        assert_eq!(parse_iso("2025-10-01T22:07:59.392Z"), Some(time));
+        assert_eq!(iso(time), "2025-10-01T22:07:59.392Z");
     }
 }

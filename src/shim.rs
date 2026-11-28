@@ -249,6 +249,10 @@ fn daemon_error(error: impl std::fmt::Display) -> ErrorData {
     ErrorData::internal_error(format!("inband: {error}"), None)
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "async keeps these methods in the shape of the trait, and the spawn runs in the runtime"
+)]
 impl ServerHandler for Shim {
     /// Accepts the MCP versions up to 2025-11-25. They start with `initialize`, and carry the
     /// channel events.

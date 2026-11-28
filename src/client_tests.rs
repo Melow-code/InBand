@@ -6,7 +6,10 @@ use crate::test_support::*;
 #[test]
 fn sse_messages_survive_split_chunks() {
     let mut lines = SseLines::default();
-    assert!(lines.push(b"event: message\ndata: {\"id\":").is_empty());
+    assert_eq!(
+        lines.push(b"event: message\ndata: {\"id\":"),
+        [] as [serde_json::Value; 0]
+    );
     let messages = lines.push(b"1,\"result\":{}}\n\ndata: not json\ndata: {\"method\":\"x\"}\n");
     assert_eq!(
         messages,
