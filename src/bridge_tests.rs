@@ -314,11 +314,9 @@ fn reading_marks_mail_read_but_peeking_does_not() {
         bridge.fetch_unread(&admin(), "opencode").unwrap()[0].content,
         "one"
     );
-    assert!(
-        bridge
-            .fetch_unread(&admin(), "opencode")
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        bridge.fetch_unread(&admin(), "opencode").unwrap(),
+        [] as [MessageRow; 0]
     );
 }
 
@@ -500,12 +498,12 @@ async fn the_cursor_replays_only_later_unread_mail() {
         rows.iter().map(|r| r.content.as_str()).collect::<Vec<_>>(),
         ["queued"]
     );
-    assert!(
+    assert_eq!(
         bridge
             .subscribe_mailbox(&admin(), "claude-b-0002", 1, None)
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        [] as [MessageRow; 0]
     );
 }
 
@@ -774,7 +772,10 @@ fn two_teams_never_reach_each_other() {
         .send(&me("claude-x-0001"), "claude-x-0001", "all", "team x only")
         .unwrap();
     assert_eq!(all.delivered_to, ["claude-x-0002"]);
-    assert!(bridge.peek_unread(&admin(), "opencode").unwrap().is_empty());
+    assert_eq!(
+        bridge.peek_unread(&admin(), "opencode").unwrap(),
+        [] as [MessageRow; 0]
+    );
 }
 
 #[test]

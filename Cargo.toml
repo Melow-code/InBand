@@ -17,23 +17,23 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 clap = { version = "4.6.7", features = ["derive"] }
 hex = "0.4.3"
 hmac = "0.13.0"
-humantime = "2.4.0"
+jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 rand = "0.10.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
-rmcp = { version = "3.5.0", features = ["server", "transport-io", "transport-streamable-http-server"] }
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rmcp = { version = "3.11.0", features = ["server", "transport-io", "transport-streamable-http-server"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 schemars = "1.2.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11.0"
 subtle = "2.6.1"
 thiserror = "2.0.21"
-tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "io-std", "time", "sync", "process", "net", "signal"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "io-std", "time", "sync", "process", "net", "signal"] }
 toon-format = { version = "0.5.0", default-features = false }
-url = "2.5.8"
+url = "2.5.9"
 
 [dev-dependencies]
-tokio = { version = "1.53.1", features = ["test-util", "macros", "rt"] }
+tokio = { version = "1.54.1", features = ["test-util", "macros", "rt"] }
 tower = { version = "0.5.3", features = ["util"] }
 
 [profile.release]
