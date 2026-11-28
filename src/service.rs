@@ -579,7 +579,10 @@ impl Service<'_> {
 
     /// The processes that run one of `files`, this command excluded, as Windows sees them.
     pub(crate) fn windows_users(&self, files: &[PathBuf]) -> Result<String, String> {
-        let script = format!("{}{WINDOWS_USERS}", files_and_own_id(files));
+        let script = format!(
+            "{}{WINDOWS_USERS}",
+            files_and_own_id(&with_long_names(files))
+        );
         let mark = self.powershell(&[], &script)?;
         Ok(mark
             .strip_prefix("users")
@@ -605,7 +608,10 @@ impl Service<'_> {
 
     /// Stops the running daemons. Returns `false` after a failure, which is in the report.
     fn stop_windows(&self, report: &mut Report) -> bool {
-        let bins = files_and_own_id(&[self.binary.to_owned(), self.old_binary()]);
+        let bins = files_and_own_id(&with_long_names(&[
+            self.binary.to_owned(),
+            self.old_binary(),
+        ]));
         match self.powershell(&[], &format!("{bins}{WINDOWS_STOP}")) {
             Ok(mark) if mark == "stopped 0" => true,
             Ok(mark) => {
@@ -744,6 +750,23 @@ impl Service<'_> {
         }
         Ok(())
     }
+}
+
+/// These files, and the long form of each path that has another one: a process can run
+/// `C:\Users\RUNNER~1\x.exe` as `C:\Users\runneradmin\x.exe`.
+fn with_long_names(files: &[PathBuf]) -> Vec<PathBuf> {
+    let mut all = files.to_vec();
+    for file in files {
+        let Ok(long) = std::fs::canonicalize(file) else {
+            continue;
+        };
+        let text = long.display().to_string();
+        let long = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text));
+        if !all.contains(&long) {
+            all.push(long);
+        }
+    }
+    all
 }
 
 /// The variables `$bins` (these files) and `$own` (the id of this process).

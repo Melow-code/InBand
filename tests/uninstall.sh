@@ -50,6 +50,7 @@ case $(uname -s) in
     sleep 120 | "$INSTALLED" shim >/dev/null 2>&1 &
     holder=$!
     sleep 3
+    powershell -NoProfile -Command 'Get-Process inband | Format-List Id, Path'
     if "$INSTALLED" uninstall --purge >"$WORK/log" 2>&1; then
       cat "$WORK/log"
       die "the binary was in use"
