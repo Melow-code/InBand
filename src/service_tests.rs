@@ -343,7 +343,15 @@ fn the_path_of_the_user_gets_the_binary_on_windows_only() {
     let windows = setup.service(Manager::RunKey, &runner);
     let mut report = Report::default();
     windows.add_to_path(&mut report);
-    windows.remove_from_path(&mut report);
+    windows.remove_from_path(&mut report).unwrap();
+    assert!(
+        !setup.data.join(STATE_FILE).exists(),
+        "the record goes with the entry"
+    );
+    // Without a record, the entry is the user's.
+    let count = runner.calls().len();
+    windows.remove_from_path(&mut report).unwrap();
+    assert_eq!(runner.calls().len(), count);
     let dir = setup.binary.parent().unwrap().display().to_string();
     let calls = runner.calls();
     assert!(
@@ -363,7 +371,8 @@ fn the_path_of_the_user_gets_the_binary_on_windows_only() {
         .add_to_path(&mut report);
     setup
         .service(Manager::Systemd, &unix)
-        .remove_from_path(&mut report);
+        .remove_from_path(&mut report)
+        .unwrap();
     assert!(unix.calls().is_empty() && report.todo.is_empty());
     let mut other = Setup::new("path-missing");
     other.env.insert("PATH".to_owned(), "/usr/bin".to_owned());

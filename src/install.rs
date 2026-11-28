@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use crate::assets::{ClientDirs, TEAM_COMMANDS};
 use crate::config::{EnvMap, load_bridge_config};
 use crate::platform::{self, Access};
+use crate::record;
 use crate::service::{Manager, Service};
 use crate::tokens::{apply_legacy_env, read_token_lines};
 
@@ -26,9 +27,11 @@ const TOKEN_VARS: [&str; 4] = [
     "INBAND_OPENCODE_TOKEN",
 ];
 /// A text that only the files of InBand contain. A file without it belongs to the user.
-const OURS_MARKER: &str = "InBand";
+pub(crate) const OURS_MARKER: &str = "InBand";
 /// A text that only the v1 command files contain: the name of the v1 tool `claim_lead`.
 const V1_MARKER: &str = "claim_lead";
+const CODEX_TABLE: &str = "[mcp_servers.inband]";
+const CODEX_APPROVE: &str = "default_tools_approval_mode = \"approve\"";
 /// The port of the daemon when `config.json` names none.
 pub(crate) const DEFAULT_PORT: u16 = 7447;
 
@@ -50,7 +53,7 @@ pub enum InstallError {
     Invalid(String),
 }
 
-fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> InstallError + '_ {
+pub(crate) fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> InstallError + '_ {
     move |source| InstallError::Io {
         path: path.to_owned(),
         source,
@@ -64,6 +67,9 @@ pub trait Runner {
     fn find(&self, program: &str) -> Option<PathBuf>;
     /// Runs a program, and returns whether it succeeded, with its output.
     fn run(&self, program: &Path, args: &[&str]) -> (bool, String);
+    /// Starts a program that outlives this command, with no input and no output. Returns whether
+    /// it started.
+    fn spawn(&self, program: &Path, args: &[&str]) -> bool;
 }
 
 /// The real programs of this machine.
@@ -90,6 +96,17 @@ impl Runner for SystemRunner {
             }
             Err(error) => (false, error.to_string()),
         }
+    }
+
+    fn spawn(&self, program: &Path, args: &[&str]) -> bool {
+        let mut command = std::process::Command::new(program);
+        command
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        platform::detach(&mut command);
+        command.spawn().is_ok()
     }
 }
 
@@ -170,7 +187,9 @@ pub fn install(options: &InstallOptions, runner: &dyn Runner) -> Result<Report, 
         ));
         state["binary"] = json!(binary.display().to_string());
     } else {
-        install_binary(&options.source_binary, &dirs.binary)?;
+        if install_binary(&options.source_binary, &dirs.binary)? {
+            state[record::COPIED] = json!(record::file_digest(&dirs.binary)?);
+        }
         report.say(format!("{}", dirs.binary.display()));
         if let Some(object) = state.as_object_mut() {
             object.shift_remove("binary");
@@ -205,13 +224,13 @@ pub fn install(options: &InstallOptions, runner: &dyn Runner) -> Result<Report, 
 
     report.step("Claude Code");
     if client_present(&dirs.claude, "claude", runner) {
-        install_claude(&dirs, runner, &mut report)?;
+        install_claude(&dirs, &data, runner, &mut report)?;
     } else {
         report.say("not found, skipped");
     }
     report.step("Codex");
     if client_present(&dirs.codex, "codex", runner) {
-        install_codex(&dirs, runner, &mut report)?;
+        install_codex(&dirs, &data, runner, &mut report)?;
     } else {
         report.say("not found, skipped");
     }
@@ -320,7 +339,7 @@ pub(crate) fn read_optional(path: &Path) -> Result<Option<String>, InstallError>
 
 /// Reads a file that contains a JSON object, and returns its text with the object. A missing file
 /// gives no text and an empty object.
-fn read_json(path: &Path) -> Result<(Option<String>, Value), InstallError> {
+pub(crate) fn read_json(path: &Path) -> Result<(Option<String>, Value), InstallError> {
     let Some(text) = read_optional(path)? else {
         return Ok((None, json!({})));
     };
@@ -359,10 +378,96 @@ fn write_json(path: &Path, before: Option<&str>, value: &Value) -> Result<bool, 
     Ok(true)
 }
 
+/// Writes the hooks of a client, as [`write_json`] does, and records what the uninstall needs to
+/// give the previous file back: that InBand made the file, or which `.bak` copy InBand wrote.
+fn write_hooks(
+    data: &Path,
+    path: &Path,
+    before: Option<&str>,
+    value: &Value,
+    client: &str,
+) -> Result<bool, InstallError> {
+    let text = json_text(before, value);
+    if before == Some(text.as_str()) {
+        return Ok(false);
+    }
+    match before {
+        None => record::created(data, path)?,
+        // A reinstall keeps the copy of the file before InBand.
+        Some(before) if has_hooks(before, client) && record::backup(data, path)?.is_some() => {}
+        Some(before) => record::write_backup(data, path, before)?,
+    }
+    if let Some(parent) = path.parent() {
+        create_dir(parent)?;
+    }
+    write_file(path, &text, None)?;
+    Ok(true)
+}
+
+/// Returns `true` when a hook file has a hook of InBand v2.
+fn has_hooks(text: &str, client: &str) -> bool {
+    serde_json::from_str::<Value>(text)
+        .is_ok_and(|mut value| remove_hooks(&mut value, |command| is_our_hook(command, client)) > 0)
+}
+
+/// Returns `true` for a hook command that InBand v2 writes: `<path of inband> hook <client>`.
+///
+/// Another program can have the same arguments, so the name of the program counts too.
+pub(crate) fn is_our_hook(command: &str, client: &str) -> bool {
+    let Some(program) = command
+        .trim()
+        .strip_suffix(client)
+        .and_then(|rest| rest.strip_suffix(" hook "))
+    else {
+        return false;
+    };
+    let program = program.trim_matches(['\'', '"']);
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    name == "inband" || name.eq_ignore_ascii_case("inband.exe")
+}
+
+/// Removes the hooks that `is_ours` accepts, then the groups, the events and the `hooks` object
+/// that held nothing else. Returns the number of removed hooks.
+pub(crate) fn remove_hooks(settings: &mut Value, is_ours: impl Fn(&str) -> bool) -> usize {
+    let mut removed = 0;
+    let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return 0;
+    };
+    let mut emptied = Vec::new();
+    for (event, groups) in hooks.iter_mut() {
+        let Some(groups) = groups.as_array_mut() else {
+            continue;
+        };
+        let groups_before = groups.len();
+        groups.retain_mut(|group| {
+            let Some(list) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let before = list.len();
+            list.retain(|hook| !hook["command"].as_str().is_some_and(&is_ours));
+            removed += before - list.len();
+            !(list.is_empty() && before > 0)
+        });
+        if groups.is_empty() && groups_before > 0 {
+            emptied.push(event.clone());
+        }
+    }
+    for event in &emptied {
+        hooks.shift_remove(event);
+    }
+    if hooks.is_empty()
+        && !emptied.is_empty()
+        && let Some(object) = settings.as_object_mut()
+    {
+        object.shift_remove("hooks");
+    }
+    removed
+}
+
 /// Returns the text of `value` for a file whose previous text is `before`: pretty JSON with the
 /// indent and the line ends of `before`, and a final line end. The keys keep their order, because
 /// `serde_json` has the `preserve_order` feature.
-fn json_text(before: Option<&str>, value: &Value) -> String {
+pub(crate) fn json_text(before: Option<&str>, value: &Value) -> String {
     let indent = before.and_then(json_indent).unwrap_or("  ");
     let formatter = serde_json::ser::PrettyFormatter::with_indent(indent.as_bytes());
     let mut bytes = Vec::new();
@@ -384,7 +489,7 @@ fn json_indent(text: &str) -> Option<&str> {
 }
 
 /// Gives `text`, written with `\n`, the `\r\n` line ends of `before` when it has them.
-fn keep_line_ends(before: Option<&str>, text: String) -> String {
+pub(crate) fn keep_line_ends(before: Option<&str>, text: String) -> String {
     if before.is_some_and(|before| before.contains("\r\n")) {
         text.replace("\r\n", "\n").replace('\n', "\r\n")
     } else {
@@ -416,8 +521,9 @@ pub(crate) fn remove_owned(path: &Path, report: &mut Report) -> Result<Removal, 
 }
 
 /// Copies the binary to `target` (see [`crate::assets::installed_binary`]) through a temporary
-/// file, so the running daemons and shims keep the old file.
-fn install_binary(source: &Path, target: &Path) -> Result<(), InstallError> {
+/// file, so the running daemons and shims keep the old file. Returns `false` when the source is
+/// already there: there is nothing to copy.
+fn install_binary(source: &Path, target: &Path) -> Result<bool, InstallError> {
     let target = target.to_owned();
     let directory = target.parent().unwrap_or(Path::new("."));
     create_dir(directory)?;
@@ -428,7 +534,7 @@ fn install_binary(source: &Path, target: &Path) -> Result<(), InstallError> {
         platform::set_access(&temporary, Access::Executable).map_err(io_error(&temporary))?;
         platform::replace_executable(&temporary, &target).map_err(io_error(&target))?;
     }
-    Ok(())
+    Ok(!same)
 }
 
 /// Reads the tokens of a `tokens.env` text, the pre-rename names included.
@@ -696,6 +802,7 @@ fn is_claude_hook(command: &str) -> bool {
 /// used an HTTP server and a separate channel server; the shim does the work of both.
 fn install_claude(
     dirs: &ClientDirs,
+    data: &Path,
     runner: &dyn Runner,
     report: &mut Report,
 ) -> Result<(), InstallError> {
@@ -711,7 +818,7 @@ fn install_claude(
         ("SessionEnd", hook(5)),
     ];
     let removed = set_hooks(&mut settings, &events, is_claude_hook);
-    write_json(&settings_path, before.as_deref(), &settings)?;
+    write_hooks(data, &settings_path, before.as_deref(), &settings, "claude")?;
     report.say(format!(
         "hooks set in {} ({removed} old hook(s) replaced)",
         settings_path.display()
@@ -773,6 +880,7 @@ fn is_codex_hook(command: &str) -> bool {
 /// so Codex needs no token in its environment.
 fn install_codex(
     dirs: &ClientDirs,
+    data: &Path,
     runner: &dyn Runner,
     report: &mut Report,
 ) -> Result<(), InstallError> {
@@ -790,7 +898,7 @@ fn install_codex(
         ("Stop", hook("Checking the inband mailbox")),
     ];
     let removed = set_hooks(&mut hooks, &events, is_codex_hook);
-    let changed = write_json(&hooks_path, before.as_deref(), &hooks)?;
+    let changed = write_hooks(data, &hooks_path, before.as_deref(), &hooks, "codex")?;
     report.say(format!(
         "hooks set in {} ({removed} old hook(s) replaced)",
         hooks_path.display()
@@ -814,11 +922,16 @@ fn install_codex(
         "--codex",
     ];
     if let Some(codex) = runner.find("codex") {
+        let config = dir.join("config.toml");
+        let pristine = record_codex_config(data, &config)?;
         runner.run(&codex, &["mcp", "remove", "inband"]);
         let (ok, output) = runner.run(&codex, &add);
         if ok {
             report.say("MCP server inband added: the shim");
-            approve_codex_tools(&dir.join("config.toml"), report)?;
+            approve_codex_tools(&config, report)?;
+            if pristine && config.exists() {
+                record::installed(data, &config)?;
+            }
         } else {
             report.say(format!("codex mcp add failed: {}", output.trim()));
             report.todo.push(format!("Run: codex {}", add.join(" ")));
@@ -829,18 +942,42 @@ fn install_codex(
     Ok(())
 }
 
+/// Records the Codex configuration before `codex mcp add` changes it: Codex writes the file again
+/// and can lose comments, so the uninstall gives the recorded file back when nothing else changed.
+/// Returns `true` when the file is as the user, or the previous install, left it.
+fn record_codex_config(data: &Path, path: &Path) -> Result<bool, InstallError> {
+    let Some(text) = read_optional(path)? else {
+        record::created(data, path)?;
+        return Ok(true);
+    };
+    if record::is_as_installed(data, path, &text)? {
+        return Ok(true);
+    }
+    record::forget_installed(data, path)?;
+    let ours = text.lines().any(is_codex_table) && text.contains("shim");
+    if ours || !record::backup_is_free(data, path)? {
+        return Ok(false);
+    }
+    record::write_backup(data, path, &text)?;
+    Ok(true)
+}
+
+/// The header of the table of InBand in the Codex configuration.
+pub(crate) fn is_codex_table(line: &str) -> bool {
+    let line = line.trim();
+    line == CODEX_TABLE || line == "[mcp_servers.\"inband\"]"
+}
+
 /// Lets Codex call the InBand tools without a confirmation prompt.
 ///
 /// A wake can start a Codex session in the background, where nobody can confirm a call: the session
 /// would never read its mail. The daemon checks the session of each call, whatever the approval.
 fn approve_codex_tools(path: &Path, report: &mut Report) -> Result<(), InstallError> {
-    const TABLE: &str = "[mcp_servers.inband]";
-    const APPROVE: &str = "default_tools_approval_mode = \"approve\"";
     let Some(text) = read_optional(path)? else {
         return Ok(());
     };
     let mut lines: Vec<&str> = text.lines().collect();
-    let Some(start) = lines.iter().position(|line| line.trim() == TABLE) else {
+    let Some(start) = lines.iter().position(|line| line.trim() == CODEX_TABLE) else {
         return Ok(());
     };
     let end = lines[start + 1..]
@@ -853,7 +990,7 @@ fn approve_codex_tools(path: &Path, report: &mut Report) -> Result<(), InstallEr
     {
         return Ok(());
     }
-    lines.insert(start + 1, APPROVE);
+    lines.insert(start + 1, CODEX_APPROVE);
     let mut updated = lines.join("\n");
     if text.ends_with('\n') {
         updated.push('\n');

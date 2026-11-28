@@ -392,6 +392,11 @@ impl MailcheckState {
         Self { directory }
     }
 
+    /// The directory of the reminder times.
+    pub(crate) fn into_directory(self) -> Option<PathBuf> {
+        self.directory
+    }
+
     /// Returns a state without a limit, for the tests.
     #[must_use]
     pub fn always() -> Self {

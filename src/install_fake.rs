@@ -13,6 +13,8 @@ pub(crate) struct FakeRunner {
     /// The first reply whose text is in the command line answers it. Without one: success, no
     /// output.
     replies: RefCell<Vec<(String, bool, String)>>,
+    /// Replies that answer one command only, before the others.
+    once: RefCell<Vec<(String, String)>>,
 }
 
 impl FakeRunner {
@@ -21,6 +23,7 @@ impl FakeRunner {
             programs: programs.iter().copied().collect(),
             calls: RefCell::new(Vec::new()),
             replies: RefCell::new(Vec::new()),
+            once: RefCell::new(Vec::new()),
         }
     }
 
@@ -29,6 +32,13 @@ impl FakeRunner {
         self.replies
             .borrow_mut()
             .push((part.to_owned(), ok, output.to_owned()));
+    }
+
+    /// Answers one command that contains `part`, with success.
+    pub(crate) fn reply_once(&self, part: &str, output: &str) {
+        self.once
+            .borrow_mut()
+            .push((part.to_owned(), output.to_owned()));
     }
 
     pub(crate) fn calls(&self) -> Vec<String> {
@@ -46,6 +56,15 @@ impl Runner for FakeRunner {
     fn run(&self, program: &Path, args: &[&str]) -> (bool, String) {
         let line = command_line(program, args);
         self.calls.borrow_mut().push(line.clone());
+        {
+            let mut once = self.once.borrow_mut();
+            if let Some(index) = once
+                .iter()
+                .position(|(part, _)| line.contains(part.as_str()))
+            {
+                return (true, once.remove(index).1);
+            }
+        }
         self.replies
             .borrow()
             .iter()
@@ -53,6 +72,12 @@ impl Runner for FakeRunner {
             .map_or((true, String::new()), |(_, ok, output)| {
                 (*ok, output.clone())
             })
+    }
+
+    fn spawn(&self, program: &Path, args: &[&str]) -> bool {
+        let line = command_line(program, args);
+        self.calls.borrow_mut().push(format!("spawn {line}"));
+        true
     }
 }
 

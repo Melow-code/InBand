@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::config::EnvMap;
 use crate::install::{
-    InstallError, Removal, Report, Runner, read_optional, remove_owned, write_file,
+    InstallError, OURS_MARKER, Removal, Report, Runner, read_optional, remove_owned, write_file,
 };
 use crate::platform::{self, Access};
 
@@ -30,7 +30,7 @@ const NAME: &str = "inband";
 /// The label of the launchd agent, and the name of its file.
 pub const LAUNCHD_LABEL: &str = "cc.melow.inband";
 /// What the installer did that it cannot see later. It is in the data directory.
-const STATE_FILE: &str = "install-state.json";
+pub(crate) const STATE_FILE: &str = "install-state.json";
 /// The log of the daemon on macOS and Windows, in the data directory.
 pub const DAEMON_LOG: &str = "daemon.log";
 /// The start of each line that the `PowerShell` scripts print for the installer.
@@ -73,13 +73,43 @@ try {
 }
 "#;
 
-/// Sets the `Run` value of the user, or removes it when `$value` is empty.
+/// Finds the processes that run one of the binaries `$bins`, this command (`$own`) excluded.
+const WINDOWS_USERS: &str = r"$ErrorActionPreference = 'Stop'
+try {
+  $ids = @(Get-CimInstance -ClassName Win32_Process |
+    Where-Object { $bins -contains $_.ExecutablePath -and $_.ProcessId -ne $own } |
+    ForEach-Object { $_.ProcessId })
+  'inband:users ' + ($ids -join ', ')
+} catch {
+  'inband:failed ' + $_
+  exit 1
+}
+";
+
+/// Waits for the end of the process `$own`, then removes the files `$bins` and the directory
+/// `$dir` when it is empty.
+const WINDOWS_REMOVE_LATER: &str = r"$ErrorActionPreference = 'SilentlyContinue'
+[Environment]::CurrentDirectory = $env:SystemRoot
+Set-Location -LiteralPath $env:SystemRoot
+Wait-Process -Id $own -Timeout 60
+for ($i = 0; $i -lt 20; $i++) {
+  $left = @($bins | Where-Object { Test-Path -LiteralPath $_ })
+  if ($left.Count -eq 0) { break }
+  $left | ForEach-Object { Remove-Item -LiteralPath $_ -Force }
+  Start-Sleep -Milliseconds 500
+}
+if (-not (Get-ChildItem -LiteralPath $dir -Force)) { Remove-Item -LiteralPath $dir -Force }
+";
+
+/// Sets the `Run` value of the user, or removes it when `$value` is empty. Only a value of InBand
+/// is removed.
 const WINDOWS_RUN_KEY: &str = r"$ErrorActionPreference = 'Stop'
 try {
   $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
   $old = $key.GetValue($name)
   if ($value -eq '') {
-    if ($null -eq $old) { 'inband:absent' } else { $key.DeleteValue($name); 'inband:removed' }
+    if ($null -eq $old) { 'inband:absent' }
+    elseif (-not ([string]$old).Contains(' start --dir ')) { 'inband:kept' } else { $key.DeleteValue($name); 'inband:removed' }
   } elseif ($old -ceq $value) {
     'inband:present'
   } else {
@@ -128,6 +158,9 @@ try {
   exit 1
 }
 ";
+
+/// The checks, 100 ms apart, that a daemon stopped.
+const STOP_TRIES: u32 = 50;
 
 /// The program that starts the daemon at login.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,13 +221,76 @@ impl Service<'_> {
     /// Returns an error when a file cannot be read or removed. A failed program is in the report.
     pub fn uninstall(&self, report: &mut Report) -> Result<(), InstallError> {
         match self.manager {
-            Manager::Systemd => self.uninstall_systemd(report),
-            Manager::Launchd => self.uninstall_launchd(report),
+            Manager::Systemd => {
+                self.uninstall_systemd(report)?;
+                self.stop_unix(report);
+                Ok(())
+            }
+            Manager::Launchd => {
+                self.uninstall_launchd(report)?;
+                self.stop_unix(report);
+                Ok(())
+            }
             Manager::RunKey => {
                 self.uninstall_windows(report);
                 Ok(())
             }
         }
+    }
+
+    /// Stops a daemon that the service manager does not own, or could not stop: one that
+    /// `inband start` or the user started.
+    fn stop_unix(&self, report: &mut Report) {
+        let (Some(ps), Some(sh)) = (self.runner.find("ps"), self.runner.find("sh")) else {
+            return;
+        };
+        let daemons = || {
+            let (_, output) = self.runner.run(&ps, &["xww", "-o", "pid=,args="]);
+            self.daemon_ids(&output)
+        };
+        let found = daemons();
+        if found.is_empty() {
+            return;
+        }
+        self.runner
+            .run(&sh, &["-c", &format!("kill -TERM {}", found.join(" "))]);
+        for _ in 0..STOP_TRIES {
+            if daemons().is_empty() {
+                report.say(format!("daemon stopped (process {})", found.join(", ")));
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        report.fail(format!(
+            "the daemon (process {}) does not stop",
+            found.join(", ")
+        ));
+    }
+
+    /// The ids of the daemons in the output of `ps`: they run the installed binary, on this data
+    /// directory. A daemon with another `--dir` is not of this install.
+    fn daemon_ids(&self, output: &str) -> Vec<String> {
+        let mut programs = vec![self.binary.display().to_string()];
+        if self.runner.find(NAME).as_deref() == Some(self.binary) {
+            programs.push(NAME.to_owned());
+        }
+        let data = self.data.display().to_string();
+        output
+            .lines()
+            .filter_map(|line| {
+                let (id, command) = line.trim().split_once(' ')?;
+                let arguments = programs.iter().find_map(|program| {
+                    let rest = command.trim().strip_prefix(program.as_str())?;
+                    rest.strip_prefix(" daemon")
+                })?;
+                let ours = arguments.is_empty()
+                    || [" --dir ", " --dir="]
+                        .iter()
+                        .any(|flag| arguments.strip_prefix(flag) == Some(data.as_str()));
+                let number = id.bytes().all(|b| b.is_ascii_digit());
+                (ours && number).then(|| id.to_owned())
+            })
+            .collect()
     }
 
     fn unit(&self) -> PathBuf {
@@ -296,7 +392,7 @@ impl Service<'_> {
         let path = self.unit();
         let systemctl = self.runner.find("systemctl");
         if let Some(systemctl) = &systemctl
-            && path.exists()
+            && read_optional(&path)?.is_some_and(|text| text.contains(OURS_MARKER))
         {
             let (ok, output) = self
                 .runner
@@ -314,7 +410,9 @@ impl Service<'_> {
         let wants = self
             .config_home
             .join("systemd/user/default.target.wants/inband.service");
-        if wants.is_symlink() {
+        // The link of a unit of the user stays with it.
+        let owned = read_optional(&path)?.is_none_or(|text| text.contains(OURS_MARKER));
+        if owned && wants.is_symlink() {
             std::fs::remove_file(&wants).map_err(|source| InstallError::Io {
                 path: wants.clone(),
                 source,
@@ -332,12 +430,14 @@ impl Service<'_> {
 
         let mut state = read_state(self.data)?;
         if let Some(user) = state["linger"].as_str().map(str::to_owned) {
+            let mut done = true;
             match self.runner.find("loginctl") {
                 Some(loginctl) => {
                     let (ok, output) = self.runner.run(&loginctl, &["disable-linger", &user]);
                     if ok {
                         report.say("linger disabled, as before the install");
                     } else {
+                        done = false;
                         report.fail(format!(
                             "loginctl disable-linger {user} failed: {}",
                             output.trim()
@@ -348,10 +448,11 @@ impl Service<'_> {
                     "The install enabled linger. To disable it, run: loginctl disable-linger {user}"
                 )),
             }
-            if let Some(object) = state.as_object_mut() {
+            // After a failure, the next uninstall tries again.
+            if done && let Some(object) = state.as_object_mut() {
                 object.shift_remove("linger");
+                write_state(self.data, &state)?;
             }
-            write_state(self.data, &state)?;
         }
         Ok(())
     }
@@ -476,14 +577,36 @@ impl Service<'_> {
         self.binary.with_extension("old")
     }
 
+    /// The processes that run one of `files`, this command excluded, as Windows sees them.
+    pub(crate) fn windows_users(&self, files: &[PathBuf]) -> Result<String, String> {
+        let script = format!("{}{WINDOWS_USERS}", files_and_own_id(files));
+        let mark = self.powershell(&[], &script)?;
+        Ok(mark
+            .strip_prefix("users")
+            .unwrap_or_default()
+            .trim()
+            .to_owned())
+    }
+
+    /// Starts a hidden script that removes `files`, and `dir` when it is empty, after the end of
+    /// this command: Windows does not remove a program that runs. Returns whether it started.
+    pub(crate) fn remove_later(&self, files: &[PathBuf], dir: &Path) -> bool {
+        let Some(powershell) = self.runner.find("powershell") else {
+            return false;
+        };
+        let script = with_variables(
+            &[("dir", &dir.display().to_string())],
+            &format!("{}{WINDOWS_REMOVE_LATER}", files_and_own_id(files)),
+        );
+        let args = powershell_args(&script, true);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.runner.spawn(&powershell, &args)
+    }
+
     /// Stops the running daemons. Returns `false` after a failure, which is in the report.
     fn stop_windows(&self, report: &mut Report) -> bool {
-        let bins = format!(
-            "@({}, {})",
-            powershell_quote(&self.binary.display().to_string()),
-            powershell_quote(&self.old_binary().display().to_string())
-        );
-        match self.powershell(&[], &format!("$bins = {bins}\n{WINDOWS_STOP}")) {
+        let bins = files_and_own_id(&[self.binary.to_owned(), self.old_binary()]);
+        match self.powershell(&[], &format!("{bins}{WINDOWS_STOP}")) {
             Ok(mark) if mark == "stopped 0" => true,
             Ok(mark) => {
                 report.say(format!("daemon {mark}"));
@@ -544,6 +667,9 @@ impl Service<'_> {
     fn uninstall_windows(&self, report: &mut Report) {
         match self.powershell(&[("name", NAME), ("value", "")], WINDOWS_RUN_KEY) {
             Ok(mark) if mark == "removed" => report.say("logon start removed"),
+            Ok(mark) if mark == "kept" => {
+                report.say("the Run value inband is not from InBand, left untouched");
+            }
             Ok(_) => report.say("no logon start to remove"),
             Err(error) => report.fail(format!("cannot remove the Run key: {error}")),
         }
@@ -573,6 +699,14 @@ impl Service<'_> {
         let dir = dir.display().to_string();
         match self.powershell(&[("dir", &dir), ("add", "$true")], WINDOWS_PATH) {
             Ok(mark) if mark == "added" => {
+                // Only an entry that the installer added goes at the uninstall.
+                let recorded = read_state(self.data).and_then(|mut state| {
+                    state["path"] = json!(dir);
+                    write_state(self.data, &state)
+                });
+                if let Err(error) = recorded {
+                    report.fail(error.to_string());
+                }
                 report.say(format!("{dir} added to your Path"));
                 report
                     .todo
@@ -583,21 +717,46 @@ impl Service<'_> {
         }
     }
 
-    /// Removes the directory of the binary from the `Path` of the user, on Windows.
-    pub fn remove_from_path(&self, report: &mut Report) {
-        let Some(dir) = self.binary.parent() else {
-            return;
+    /// Removes the directory that the installer added to the `Path` of the user, on Windows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the install state cannot be read or written.
+    pub fn remove_from_path(&self, report: &mut Report) -> Result<(), InstallError> {
+        let mut state = read_state(self.data)?;
+        let Some(dir) = state["path"].as_str().map(str::to_owned) else {
+            return Ok(());
         };
         if self.manager != Manager::RunKey {
-            return;
+            return Ok(());
         }
-        let dir = dir.display().to_string();
         match self.powershell(&[("dir", &dir), ("add", "$false")], WINDOWS_PATH) {
-            Ok(mark) if mark == "removed" => report.say(format!("{dir} removed from your Path")),
-            Ok(_) => {}
+            Ok(mark) => {
+                if mark == "removed" {
+                    report.say(format!("{dir} removed from your Path"));
+                }
+                if let Some(object) = state.as_object_mut() {
+                    object.shift_remove("path");
+                }
+                write_state(self.data, &state)?;
+            }
             Err(error) => report.fail(format!("cannot remove {dir} from your Path: {error}")),
         }
+        Ok(())
     }
+}
+
+/// The variables `$bins` (these files) and `$own` (the id of this process).
+fn files_and_own_id(files: &[PathBuf]) -> String {
+    let list: Vec<String> = files
+        .iter()
+        .map(|path| powershell_quote(&path.display().to_string()))
+        .collect();
+    format!(
+        "$bins = @({})\n$own = {}\n",
+        list.join(", "),
+        std::process::id()
+    )
 }
 
 fn create_dir(dir: &Path) -> Result<(), InstallError> {

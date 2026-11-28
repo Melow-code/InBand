@@ -13,6 +13,7 @@ use inband::hooks::{self, MailcheckState};
 use inband::install;
 use inband::opencode_cli;
 use inband::service::{self, Started};
+use inband::uninstall::UninstallOptions;
 use serde_json::Value;
 
 /// The largest hook input. A hook JSON is small: a larger input is not one.
@@ -82,6 +83,12 @@ enum Command {
                     no copy, no PATH change. A Homebrew binary is found without it"
         )]
         binary: Option<PathBuf>,
+    },
+    /// Remove what install added: the service, the hooks, the MCP servers, the commands and the
+    /// binary. Your own settings stay. Safe to run again.
+    Uninstall {
+        #[arg(long, help = "Also remove the data: tokens, configuration, mail, logs")]
+        purge: bool,
     },
     /// What the OpenCode plugin runs, for one session.
     Opencode {
@@ -253,6 +260,46 @@ async fn install(client: bool, no_service: bool, binary: Option<PathBuf>) -> Res
     Ok(())
 }
 
+/// Runs the uninstaller, then prints what it did.
+fn uninstall(purge: bool) -> Result<(), String> {
+    let env = env();
+    let home = env
+        .get("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .ok_or("no home directory: set HOME")?;
+    let runner = install::SystemRunner {
+        path: env.get("PATH").cloned(),
+    };
+    let options = UninstallOptions {
+        home,
+        env,
+        purge,
+        current_exe: std::env::current_exe().ok(),
+        manager: service::MANAGER,
+    };
+    let report = inband::uninstall::uninstall(&options, &runner);
+    for line in &report.lines {
+        println!("{line}");
+    }
+    if !report.todo.is_empty() {
+        println!("\n== Still to do");
+        for item in &report.todo {
+            println!("  - {item}");
+        }
+    }
+    match report.failures.len() {
+        0 => {
+            println!("\nInBand is removed. Restart your agents.");
+            Ok(())
+        }
+        count => Err(format!(
+            "{count} step(s) failed: {}",
+            report.failures.join("; ")
+        )),
+    }
+}
+
 /// Starts the daemon in the background, see [`service::start`].
 fn start(dir: Option<PathBuf>) -> Result<(), String> {
     let data = dir
@@ -326,6 +373,7 @@ fn main() -> ExitCode {
         } => runtime
             .block_on(install(client, no_service, binary))
             .map(|()| ExitCode::SUCCESS),
+        Command::Uninstall { purge } => uninstall(purge).map(|()| ExitCode::SUCCESS),
         Command::Shim { codex } => runtime
             .block_on(inband::shim::run(codex))
             .map(|()| ExitCode::SUCCESS),
