@@ -23,7 +23,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       # rustup is preinstalled on the runners and reads rust-toolchain.toml.
       - name: Install the pinned toolchain
@@ -56,7 +56,7 @@ jobs:
     # The dependencies are the same on all systems: one check is sufficient.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
@@ -65,3 +65,19 @@ jobs:
         run: |
           cargo install cargo-audit --locked
           cargo audit --deny warnings
+
+  # The ruleset of main requires one check with the name `test`. It passes only when all the jobs
+  # above pass: a job that fails, stops or does not run makes it fail.
+  required:
+    name: test
+    needs: [test, audit]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the results
+        env:
+          TEST: ${{ needs.test.result }}
+          AUDIT: ${{ needs.audit.result }}
+        run: |
+          echo "test: $TEST, audit: $AUDIT"
+          [ "$TEST" = success ] && [ "$AUDIT" = success ]
