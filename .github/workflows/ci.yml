@@ -39,7 +39,12 @@ jobs:
         run: cargo test --locked
 
       - name: Shell syntax
-        run: sh -n install.sh
+        run: sh -n install.sh tests/install_sh.sh
+
+      # install.sh runs on Linux and macOS only; the test uses no network.
+      - name: Test install.sh
+        if: runner.os != 'Windows'
+        run: sh tests/install_sh.sh
 
   audit:
     # The dependencies are the same on all systems: one check is sufficient.

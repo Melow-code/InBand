@@ -1,64 +1,112 @@
 #!/bin/sh
 # Installs InBand: gets the inband binary, then runs `inband install`, which installs the daemon
-# and connects Claude Code, Codex and OpenCode. From a checkout with cargo, the binary is built;
-# else the static binary of the latest release is downloaded and its SHA-256 checked.
+# and connects Claude Code, Codex and OpenCode.
+#
+# Run from an InBand checkout with cargo, it builds the binary from that checkout. Run any other
+# way (piped from curl, or from a checkout without cargo), it downloads the binary of the latest
+# release and checks its SHA-256. It never builds the project of the current directory.
 set -eu
 
 REPO="ruipedro-pinheiro/InBand"
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# The directory the release files are downloaded from. The tests point it at local files.
+BASE_URL=${INBAND_BASE_URL:-"https://github.com/$REPO/releases/latest/download"}
 
 usage() {
   cat <<'EOF'
 usage: ./install.sh [--client] [--no-service]
+       curl -fsSL https://github.com/ruipedro-pinheiro/InBand/releases/latest/download/install.sh | sh -s -- [options]
 
 Installs InBand: gets the inband binary, then runs `inband install`, which sets up the
 daemon and connects Claude Code, Codex and OpenCode. Safe to run again; it migrates a v1 install.
 
   --client      this machine runs agents only; the daemon runs on another machine
-  --no-service  do not install the systemd user service
+  --no-service  do not install the daemon as a user service
 
-From a checkout with cargo, it builds inband. Without cargo, it downloads the static binary
-of the latest release and checks its SHA-256.
+Run from an InBand checkout with cargo, it builds inband from that checkout. Otherwise it
+downloads the binary of the latest release (Linux or macOS, x86_64 or ARM64) and checks
+its SHA-256.
 EOF
 }
 
-# The architecture name of the release archives: x86_64 or aarch64.
-release_arch() {
-  case "$(uname -s)-$(uname -m)" in
-    Linux-x86_64) echo x86_64 ;;
-    Linux-aarch64|Linux-arm64) echo aarch64 ;;
-    *) echo "no release binary for $(uname -s) $(uname -m): install Rust (https://rustup.rs) and run this from a checkout" >&2
-       exit 1 ;;
+die() {
+  echo "install.sh: $*" >&2
+  exit 1
+}
+
+# Prints the directory of this script when it is a file in an InBand checkout, else nothing.
+# Piped from curl, $0 is the shell (`sh`, `/bin/sh`, `-bash`...), not this file.
+checkout_dir() {
+  case "$0" in
+    install.sh | */install.sh) ;;
+    *) return 0 ;;
+  esac
+  [ -f "$0" ] || return 0
+  dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || return 0
+  [ -f "$dir/Cargo.toml" ] || return 0
+  grep -q '^name = "inband"$' "$dir/Cargo.toml" || return 0
+  echo "$dir"
+}
+
+# The name of the release archive for this machine.
+release_archive() {
+  os=$(uname -s)
+  machine=$(uname -m)
+  case "$machine" in
+    x86_64 | amd64) arch=x86_64 ;;
+    aarch64 | arm64) arch=aarch64 ;;
+    *) die "no release binary for the $machine processor: install Rust (https://rustup.rs) and run ./install.sh from a clone of https://github.com/$REPO" ;;
+  esac
+  case "$os" in
+    Linux) echo "inband-$arch-linux.tar.gz" ;;
+    Darwin) echo "inband-$arch-macos.tar.gz" ;;
+    *) die "no release binary for $os: install Rust (https://rustup.rs) and run ./install.sh from a clone of https://github.com/$REPO" ;;
   esac
 }
 
-# Downloads the binary of the latest release into the directory $1, and checks its SHA-256.
+# Prints the SHA-256 of the file $1.
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d ' ' -f 1
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | cut -d ' ' -f 1
+  else
+    die "sha256sum or shasum is required to check the download"
+  fi
+}
+
+# Downloads the archive $2 of the latest release into the directory $1, checks its SHA-256 and
+# extracts it there.
 download() {
   dir=$1
-  arch=$(release_arch)
-  command -v curl >/dev/null 2>&1 || { echo "curl is required" >&2; exit 1; }
-  command -v sha256sum >/dev/null 2>&1 || { echo "sha256sum is required" >&2; exit 1; }
-  base="https://github.com/$REPO/releases/latest/download"
-  archive="inband-$arch-linux.tar.gz"
+  archive=$2
+  command -v curl >/dev/null 2>&1 || die "curl is required to download inband"
   echo "== Downloading $archive"
-  curl -fsSL -o "$dir/$archive" "$base/$archive"
-  curl -fsSL -o "$dir/SHA256SUMS" "$base/SHA256SUMS"
-  (cd "$dir" && grep " $archive\$" SHA256SUMS | sha256sum -c -) || { echo "checksum mismatch" >&2; exit 1; }
-  tar -xzf "$dir/$archive" -C "$dir"
+  curl -fsSL -o "$dir/$archive" "$BASE_URL/$archive" || die "cannot download $BASE_URL/$archive"
+  curl -fsSL -o "$dir/SHA256SUMS" "$BASE_URL/SHA256SUMS" || die "cannot download $BASE_URL/SHA256SUMS"
+  expected=$(awk -v f="$archive" '$2 == f || $2 == "*" f { print $1; exit }' "$dir/SHA256SUMS")
+  [ -n "$expected" ] || die "$archive is not listed in SHA256SUMS"
+  actual=$(sha256 "$dir/$archive")
+  [ "$actual" = "$expected" ] || die "checksum mismatch for $archive: expected $expected, got $actual"
+  tar -xzf "$dir/$archive" -C "$dir" || die "cannot extract $archive"
+  [ -x "$dir/inband" ] || die "$archive has no inband binary"
 }
 
 case "${1:-}" in
-  -h|--help) usage; exit 0 ;;
+  -h | --help) usage; exit 0 ;;
 esac
 
-if [ -f "$ROOT/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
-  echo "== Building inband with cargo"
-  (cd "$ROOT" && cargo build --release --locked)
+ROOT=$(checkout_dir)
+if [ -n "$ROOT" ] && command -v cargo >/dev/null 2>&1; then
+  echo "== Building inband from $ROOT"
+  (cd "$ROOT" && cargo build --release --locked) || die "cargo build failed"
   BIN="$ROOT/target/release/inband"
 else
-  TMP=$(mktemp -d)
+  [ -n "$ROOT" ] && echo "== cargo not found: downloading the release binary instead"
+  ARCHIVE=$(release_archive)
+  TMP=$(mktemp -d) || die "cannot create a temporary directory"
   trap 'rm -rf "$TMP"' EXIT
-  download "$TMP"
+  trap 'exit 1' HUP INT TERM
+  download "$TMP" "$ARCHIVE"
   BIN="$TMP/inband"
 fi
 
