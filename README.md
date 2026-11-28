@@ -175,7 +175,8 @@ What was tested with 2.1.0:
   systemd. Also mail between two Claude Code 2.1.332 sessions, and in both
   directions between Claude Code and Codex 0.172.0. A local script replaced the
   models, so this test says nothing about how well a model uses the tools.
-- Tested only on CI machines: macOS and Windows.
+- Tested on CI machines: the install, the daemon and the uninstall on macOS and
+  Windows.
 - Not tested: a login after a restart, the pages of the Windows setup,
   SmartScreen and antivirus programs, a Windows account without administrator
   rights, a real systemd or launchd session on a user's computer, Windows ARM64,
