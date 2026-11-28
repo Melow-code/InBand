@@ -498,7 +498,10 @@ fn the_json_files_of_the_user_keep_their_order_indent_and_line_ends() {
 
     let runner = FakeRunner::new(&[]);
     install(&options(&home, false), &runner).unwrap();
-    let command = format!("'{}' hook claude", home.join(".local/bin/inband").display());
+    // The command as JSON text: the quotes and the separators of this system are escaped.
+    let binary = installed_binary(&home, &EnvMap::new());
+    let command =
+        serde_json::to_string(&format!("{} hook claude", platform::shell_quote(&binary))).unwrap();
     let mut ours = String::new();
     for (event, timeout) in [
         ("SessionStart", 10),
@@ -508,7 +511,7 @@ fn the_json_files_of_the_user_keep_their_order_indent_and_line_ends() {
     ] {
         write!(
             ours,
-            ",\n\t\t\"{event}\": [\n\t\t\t{{\n\t\t\t\t\"hooks\": [\n\t\t\t\t\t{{\n\t\t\t\t\t\t\"type\": \"command\",\n\t\t\t\t\t\t\"command\": \"{command}\",\n\t\t\t\t\t\t\"timeout\": {timeout}\n\t\t\t\t\t}}\n\t\t\t\t]\n\t\t\t}}\n\t\t]"
+            ",\n\t\t\"{event}\": [\n\t\t\t{{\n\t\t\t\t\"hooks\": [\n\t\t\t\t\t{{\n\t\t\t\t\t\t\"type\": \"command\",\n\t\t\t\t\t\t\"command\": {command},\n\t\t\t\t\t\t\"timeout\": {timeout}\n\t\t\t\t\t}}\n\t\t\t\t]\n\t\t\t}}\n\t\t]"
         )
         .unwrap();
     }
