@@ -1,0 +1,63 @@
+# Changelog
+
+## 2.1.0 (2026-11-28)
+
+Added
+
+- macOS and Windows. The daemon starts at login: launchd agent on macOS, Run
+  key on Windows, systemd user service on Linux as before.
+- `InBand-Setup.exe` for Windows x86_64. It is not signed.
+- `inband uninstall`, and `--purge` to remove the data too.
+- `inband start` starts the daemon in the background.
+- `inband install --binary` keeps the binary of a package manager where it is.
+- The release has `install.sh`, and a build attestation for each file.
+
+Changed
+
+- On Linux, the first install turns on linger, so the daemon runs after the
+  logout. An upgrade does not.
+- The install stops a daemon that you started by hand, and starts the new one.
+  It fails with a message when another program holds the port.
+- The daemon sets its data directory to mode 700 and `tokens.env` to mode 600 at
+  each start.
+- `install.sh` downloads over HTTPS only. It builds from source only in an
+  InBand checkout.
+- On Windows, InBand uses `USERPROFILE` before `HOME`.
+
+Fixed
+
+- The install and the uninstall keep the key order, the indent and the line
+  ends of your JSON files.
+- The install keeps your own commands, hooks and `.bak` files. It follows a
+  linked settings file and does not replace the link.
+- It renames changed v1 files to `.bak` and does not delete them.
+- The mailbox of a Claude Code session stays the same when the agent changes
+  directory.
+- Every link names Melow-code/InBand.
+- Rust and the libraries that had security advisories are updated.
+
+## 2.0.0 (2026-10-02)
+
+- One Rust binary replaces the Bun daemon, the shell hooks and the channel
+  shim.
+- Several teams, with `/lead x`, `/join x` and `/solo`. A new session is solo.
+  The mesh routing option and the `claim_lead` tool are removed.
+- Each OpenCode session has its own mailbox, through a plugin.
+- The daemon checks the session of each call: sending, reading, waiting and
+  team commands.
+- Codex uses the shim and needs no token in its environment.
+- The hooks refuse and report changed InBand command files.
+
+v1 clients cannot talk to a v2 daemon. See
+[docs/migration.md](docs/migration.md).
+
+## 1.0.0 (2026-10-02)
+
+- First release. One mailbox for each Claude Code and Codex session, with the
+  mail in SQLite.
+- The daemon wakes idle sessions: a channel for Claude Code, `codex queue` for
+  Codex, `prompt_async` for OpenCode.
+- `/lead` selects the lead session.
+- `install.sh --client` connects a second machine through an SSH tunnel.
+- The daemon listens on loopback only. The hooks sign their requests.
+- Installs of the previous name, agent-bridge, migrate.
