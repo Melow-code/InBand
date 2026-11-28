@@ -231,7 +231,7 @@ async fn install(client: bool, no_service: bool, binary: Option<PathBuf>) -> Res
     let runner = install::SystemRunner {
         path: env.get("PATH").cloned(),
     };
-    let report = install::install(&options, &runner).map_err(|error| error.to_string())?;
+    let mut report = install::install(&options, &runner).map_err(|error| error.to_string())?;
     for line in &report.lines {
         println!("{line}");
     }
@@ -239,7 +239,13 @@ async fn install(client: bool, no_service: bool, binary: Option<PathBuf>) -> Res
         let data = install::data_dir(&home, &env);
         let hint = service::health_hint(service::MANAGER, &report.binary, &data);
         println!("\n== Health check");
-        println!("  {}", health(&hint).await);
+        match health(&hint).await {
+            Ok(line) => println!("  {line}"),
+            Err(line) => {
+                println!("  FAILED: {line}");
+                report.failures.push(line);
+            }
+        }
     }
     if !report.todo.is_empty() {
         println!("\n== Still to do");
@@ -315,19 +321,22 @@ fn start(dir: Option<PathBuf>) -> Result<(), String> {
             data.join(service::DAEMON_LOG).display()
         ),
         Started::Running(port) => {
-            println!("a daemon already listens on 127.0.0.1:{port}: nothing started");
+            println!(
+                "a program already listens on 127.0.0.1:{port}, usually the daemon: nothing started"
+            );
         }
     }
     Ok(())
 }
 
 /// Asks the new daemon for its health: 10 tries, 0.5 s apart. `hint` says where to look when it
-/// does not answer.
-async fn health(hint: &str) -> String {
+/// does not answer. An answer of another version is an error: the daemon did not restart.
+async fn health(hint: &str) -> Result<String, String> {
     let daemon = match Client::from_env("admin", env()) {
         Ok(daemon) => daemon,
-        Err(error) => return format!("cannot check: {error}"),
+        Err(error) => return Ok(format!("cannot check: {error}")),
     };
+    let mut other = None;
     for _ in 0..10 {
         if let Ok(reply) = daemon
             .request(
@@ -340,11 +349,20 @@ async fn health(hint: &str) -> String {
             .await
             && reply["ok"] == true
         {
-            return "the daemon answers".to_owned();
+            match service::other_version(&reply) {
+                None => return Ok("the daemon answers".to_owned()),
+                Some(version) => other = Some(version),
+            }
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
-    format!("the daemon does not answer. Look at: {hint}")
+    match other {
+        Some(version) => Err(format!(
+            "the daemon that answers has another version ({version}): it did NOT restart. Look at: \
+             {hint}"
+        )),
+        None => Ok(format!("the daemon does not answer. Look at: {hint}")),
+    }
 }
 
 fn main() -> ExitCode {

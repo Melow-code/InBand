@@ -139,6 +139,212 @@ fn a_refused_linger_tells_the_user_why_and_how() {
     assert!(!setup.data.join(STATE_FILE).exists());
 }
 
+/// The user can have turned it off since the first install.
+#[test]
+fn an_upgrade_does_not_turn_linger_on() {
+    let setup = Setup::new("linger-upgrade");
+    let unit = setup.config.join("systemd/user/inband.service");
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    std::fs::write(&unit, SERVICE_UNIT).unwrap();
+    let runner = FakeRunner::new(&["systemctl", "loginctl"]);
+    runner.reply("show-user dev", true, "no\n");
+    let mut report = Report::default();
+    let service = setup.service(Manager::Systemd, &runner);
+    service.install(&mut report).unwrap();
+    assert!(
+        !runner
+            .calls()
+            .iter()
+            .any(|call| call.contains("enable-linger"))
+    );
+    let text = report.lines.join("\n");
+    assert!(text.contains("loginctl enable-linger dev"), "{text}");
+    assert!(!setup.data.join(STATE_FILE).exists());
+}
+
+/// A daemon that the user started holds the port: it stops before the service starts.
+#[test]
+fn a_daemon_that_the_user_started_stops_before_the_service_starts() {
+    for manager in [Manager::Systemd, Manager::Launchd] {
+        let setup = Setup::new(&format!("by-hand-{manager:?}"));
+        let runner = FakeRunner::new(&["systemctl", "launchctl", "id", "ps", "sh"]);
+        runner.reply("id -u", true, "501\n");
+        let daemon = format!(
+            " 4242 {} daemon --dir {}\n",
+            setup.binary.display(),
+            setup.data.display()
+        );
+        runner.reply_once("ps xww", &daemon);
+        let mut report = Report::default();
+        setup
+            .service(manager, &runner)
+            .install(&mut report)
+            .unwrap();
+        assert_eq!(report.failures, [] as [String; 0]);
+        assert!(
+            report
+                .lines
+                .join("\n")
+                .contains("daemon stopped (process 4242)")
+        );
+        let calls = runner.calls();
+        let index = |part: &str| calls.iter().position(|call| call.contains(part)).unwrap();
+        let started = match manager {
+            Manager::Launchd => index("bootstrap"),
+            _ => index("--user restart inband"),
+        };
+        assert!(index("kill -TERM 4242") < started, "{calls:#?}");
+    }
+}
+
+/// Another program on the port would answer as if the daemon had restarted.
+#[test]
+fn a_port_that_another_program_holds_is_a_clear_failure() {
+    for manager in [Manager::Systemd, Manager::Launchd, Manager::RunKey] {
+        let setup = Setup::new(&format!("busy-{manager:?}"));
+        let runner = FakeRunner::new(&["systemctl", "launchctl", "id", "powershell"]);
+        runner.reply("id -u", true, "501\n");
+        runner.reply("Run')", true, "inband:set\r\n");
+        runner.reply("Win32_Process -Filter", true, "inband:stopped 0\r\n");
+        runner.busy_port(PORT_TRIES);
+        let mut report = Report::default();
+        setup
+            .service(manager, &runner)
+            .install(&mut report)
+            .unwrap();
+        assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+        assert!(report.failures[0].contains("did NOT restart"));
+        assert!(report.failures[0].contains("127.0.0.1:7447"));
+        let calls = runner.calls();
+        for start in ["--user restart", "bootstrap", "MethodName Create"] {
+            assert!(!calls.iter().any(|call| call.contains(start)), "{calls:#?}");
+        }
+        assert!(!report.lines.join("\n").contains("restarted"));
+    }
+
+    // A port that becomes free is not a failure.
+    let setup = Setup::new("busy-short");
+    let runner = FakeRunner::new(&["systemctl"]);
+    runner.busy_port(2);
+    let mut report = Report::default();
+    setup
+        .service(Manager::Systemd, &runner)
+        .install(&mut report)
+        .unwrap();
+    assert_eq!(report.failures, [] as [String; 0]);
+    assert!(report.lines.join("\n").contains("enabled and restarted"));
+}
+
+#[test]
+fn a_service_file_of_the_user_is_not_overwritten_and_one_of_v1_is() {
+    let setup = Setup::new("unit-foreign");
+    let files = [
+        (
+            Manager::Systemd,
+            setup.config.join("systemd/user/inband.service"),
+        ),
+        (
+            Manager::Launchd,
+            setup.dir.join("Library/LaunchAgents/cc.melow.inband.plist"),
+        ),
+    ];
+    for (manager, file) in &files {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "mine\n").unwrap();
+        let runner = FakeRunner::new(&["systemctl", "launchctl", "id"]);
+        let mut report = Report::default();
+        setup
+            .service(*manager, &runner)
+            .install(&mut report)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "mine\n");
+        assert!(report.failures[0].contains("is yours, left untouched"));
+        assert!(runner.calls().is_empty(), "{:?}", runner.calls());
+    }
+    let unit = &files[0].1;
+    std::fs::write(
+        unit,
+        "[Unit]\nDescription=inband MCP daemon (async messaging between coding agents)\n",
+    )
+    .unwrap();
+    let runner = FakeRunner::new(&["systemctl"]);
+    let mut report = Report::default();
+    setup
+        .service(Manager::Systemd, &runner)
+        .install(&mut report)
+        .unwrap();
+    assert_eq!(report.failures, [] as [String; 0]);
+    assert!(std::fs::read_to_string(unit).unwrap().contains(OURS_MARKER));
+}
+
+#[test]
+fn a_run_value_of_another_program_stays() {
+    let setup = Setup::new("run-foreign");
+    let runner = FakeRunner::new(&["powershell"]);
+    runner.reply("Run')", true, "inband:kept\r\n");
+    runner.reply("Win32_Process -Filter", true, "inband:stopped 0\r\n");
+    runner.reply("MethodName Create", true, "inband:started 1\r\n");
+    let mut report = Report::default();
+    setup
+        .service(Manager::RunKey, &runner)
+        .install(&mut report)
+        .unwrap();
+    assert!(report.failures[0].contains("does NOT start at logon"));
+    assert!(!report.lines.join("\n").contains("starts at each logon"));
+}
+
+/// The registry itself, on the machine of the CI: the script never replaces a foreign value.
+#[cfg(windows)]
+#[test]
+fn the_run_key_script_replaces_only_a_value_of_inband() {
+    let path = std::env::var("PATH").ok();
+    let runner = crate::install::SystemRunner { path };
+    let setup = Setup::new("run-key");
+    let service = Service {
+        manager: Manager::RunKey,
+        home: &setup.dir,
+        binary: &setup.binary,
+        data: &setup.data,
+        config_home: &setup.config,
+        env: &setup.env,
+        runner: &runner,
+    };
+    let name = format!("inband-test-{}", std::process::id());
+    let set =
+        |value: &str| service.powershell(&[("name", &name), ("value", value)], WINDOWS_RUN_KEY);
+    // A quote of each kind reaches the registry as it is.
+    let ours = "\"C:\\O\u{2019}Brien's\\inband.exe\" start --dir \"x\"";
+    assert_eq!(set(ours).unwrap(), "set");
+    assert_eq!(set(ours).unwrap(), "present");
+    assert_eq!(set("\"y\" start --dir \"y\"").unwrap(), "set");
+    let foreign = format!(
+        "{}\n[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\\Microsoft\\Windows\\CurrentVersion\\Run').SetValue($name, 'mine')\n'inband:done'",
+        with_variables(&[("name", &name)], "")
+    );
+    service.powershell(&[], &foreign).unwrap();
+    assert_eq!(set(ours).unwrap(), "kept");
+    assert_eq!(set("").unwrap(), "kept");
+    let clean = foreign.replace(".SetValue($name, 'mine')", ".DeleteValue($name)");
+    service.powershell(&[], &clean).unwrap();
+    assert_eq!(set("").unwrap(), "absent");
+}
+
+#[test]
+fn only_a_daemon_of_this_version_is_the_new_one() {
+    assert_eq!(
+        other_version(&json!({"ok": true, "version": env!("CARGO_PKG_VERSION")})),
+        None
+    );
+    assert_eq!(
+        other_version(&json!({"ok": true, "version": "1.0.0"})).as_deref(),
+        Some("1.0.0")
+    );
+    assert_eq!(
+        other_version(&json!({"ok": true})).as_deref(),
+        Some("older than 2.1")
+    );
+}
+
 #[test]
 fn a_unit_of_the_user_is_not_removed() {
     let setup = Setup::new("unit-user");
@@ -249,10 +455,8 @@ fn the_daemon_starts_apart_with_its_log() {
         .port();
     write_config(&setup.data, port);
     // `sh daemon --dir <data>` fails to open the script `daemon`: its error goes to the log.
-    let Started::Spawned(id) = start(Path::new("/bin/sh"), &setup.data).unwrap() else {
-        panic!("nothing started");
-    };
-    assert!(id > 0);
+    let error = start(Path::new("/bin/sh"), &setup.data).unwrap_err();
+    assert!(error.to_string().contains("ended at once"), "{error}");
     let log = setup.data.join(DAEMON_LOG);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
@@ -268,6 +472,49 @@ fn the_daemon_starts_apart_with_its_log() {
 fn write_config(data: &Path, port: u16) {
     std::fs::create_dir_all(data).unwrap();
     std::fs::write(data.join("config.json"), format!("{{\"port\": {port}}}\n")).unwrap();
+}
+
+/// Two starts at the same time: one daemon, and the second start says that one runs.
+#[cfg(unix)]
+#[test]
+fn two_starts_at_the_same_time_start_one_daemon() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let setup = Setup::new("start-twice");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    write_config(&setup.data, port);
+    let opened = setup.dir.join("opened");
+    let program = setup.dir.join("program");
+    // It stays alive. The test listens for it, after some time.
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\necho x >> '{}'\nexec sleep 3\n",
+            opened.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let results = std::thread::scope(|scope| {
+        let starts = [0, 1].map(|_| scope.spawn(|| start(&program, &setup.data).unwrap()));
+        while !opened.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let _listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        starts.map(|start| start.join().unwrap())
+    });
+    assert_eq!(std::fs::read_to_string(&opened).unwrap(), "x\n");
+    assert!(results.contains(&Started::Running(port)), "{results:?}");
+    assert!(
+        results
+            .iter()
+            .any(|result| matches!(result, Started::Spawned(_))),
+        "{results:?}"
+    );
 }
 
 /// A second `inband start`, for example at a logon while the daemon runs, starts nothing.
@@ -386,6 +633,11 @@ fn the_path_of_the_user_gets_the_binary_on_windows_only() {
 fn variables_reach_powershell_as_they_are() {
     let script = with_variables(&[("dir", r"C:\Users\O'Brien é"), ("add", "$true")], "x");
     assert_eq!(script, "$dir = 'C:\\Users\\O''Brien é'\n$add = $true\nx");
+    // PowerShell ends a string at a curly quote too.
+    assert_eq!(
+        powershell_quote("a\u{2018}b\u{2019}c\u{201a}d\u{201b}e\u{201c}"),
+        "'a\u{2018}\u{2018}b\u{2019}\u{2019}c\u{201a}\u{201a}d\u{201b}\u{201b}e\u{201c}'"
+    );
     let args = powershell_args("Write-Output 'é'", true);
     assert_eq!(
         args[..4],

@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::assets::{ClientDirs, TEAM_COMMANDS, is_v1_lead, is_written_by_inband};
+use crate::assets::{
+    ClientDirs, TEAM_COMMANDS, is_v1_lead, is_v1_team_command, is_written_by_inband,
+};
 use crate::config::{EnvMap, load_bridge_config};
 use crate::platform::{self, Access};
 use crate::record;
@@ -18,7 +20,7 @@ use crate::service::{Manager, Service};
 use crate::tokens::{apply_legacy_env, read_token_lines};
 
 const CONFIG_EXAMPLE: &str = include_str!("../assets/config.example.json");
-/// The marker of the Codex skills of an earlier version, which the installer now removes.
+/// The marker of the Codex skills of an earlier version, which the installer now sets aside.
 const CODEX_SKILL_MARKER: &str = "InBand team command";
 const TOKEN_VARS: [&str; 4] = [
     "INBAND_ADMIN_TOKEN",
@@ -30,6 +32,14 @@ const TOKEN_VARS: [&str; 4] = [
 pub(crate) const OURS_MARKER: &str = "InBand";
 /// A text of the v1 command files: the name of the v1 tool `claim_lead`.
 const V1_MARKER: &str = "claim_lead";
+/// The files of v1 in the hook directory of Claude Code.
+const V1_HOOK_FILES: [&str; 5] = [
+    "inband-name.sh",
+    "inband-disconnect.sh",
+    "inband-mailcheck.sh",
+    "inband-compute-name.sh",
+    "inband-env.sh",
+];
 /// The hook scripts of v1, after and before the rename.
 const V1_CLAUDE_SCRIPTS: [&str; 6] = [
     "inband-name.sh",
@@ -86,6 +96,8 @@ pub trait Runner {
     /// Starts a program that outlives this command, with no input and no output. Returns whether
     /// it started.
     fn spawn(&self, program: &Path, args: &[&str]) -> bool;
+    /// Returns `true` when a program accepts connections on this port of the loopback address.
+    fn port_in_use(&self, port: u16) -> bool;
 }
 
 /// The real programs of this machine.
@@ -123,6 +135,10 @@ impl Runner for SystemRunner {
             .stderr(std::process::Stdio::null());
         platform::detach(&mut command);
         command.spawn().is_ok()
+    }
+
+    fn port_in_use(&self, port: u16) -> bool {
+        crate::service::port_in_use(port)
     }
 }
 
@@ -243,19 +259,22 @@ pub fn install(options: &InstallOptions, runner: &dyn Runner) -> Result<Report, 
 
     report.step("Claude Code");
     if client_present(&dirs.claude, "claude", runner) {
-        install_claude(&dirs, &data, &binaries, runner, &mut report)?;
+        let result = install_claude(&dirs, &data, &binaries, runner, &mut report);
+        check(result, &mut report);
     } else {
         report.say("not found, skipped");
     }
     report.step("Codex");
     if client_present(&dirs.codex, "codex", runner) {
-        install_codex(&dirs, &data, &binaries, runner, &mut report)?;
+        let result = install_codex(&dirs, &data, &binaries, runner, &mut report);
+        check(result, &mut report);
     } else {
         report.say("not found, skipped");
     }
     report.step("OpenCode");
     if client_present(&dirs.opencode(), "opencode", runner) {
-        install_opencode(&dirs, &data, &mut report)?;
+        let result = install_opencode(&dirs, &data, &mut report);
+        check(result, &mut report);
     } else {
         report.say("not found, skipped");
     }
@@ -263,6 +282,8 @@ pub fn install(options: &InstallOptions, runner: &dyn Runner) -> Result<Report, 
     if options.service && !options.client_only {
         report.step("Daemon service");
         service.install(&mut report)?;
+    } else if !options.client_only {
+        service.say_not_restarted(&mut report);
     }
     if options.client_only {
         report.todo.push(format!(
@@ -270,6 +291,14 @@ pub fn install(options: &InstallOptions, runner: &dyn Runner) -> Result<Report, 
         ));
     }
     Ok(report)
+}
+
+/// Puts the error of a client in the report. The other steps still run: the binary is already the
+/// new one, and the daemon must restart on it.
+fn check(result: Result<(), InstallError>, report: &mut Report) {
+    if let Err(error) = result {
+        report.fail(error.to_string());
+    }
 }
 
 /// The data directory: `$INBAND_HOME`, else the default of this system.
@@ -327,21 +356,55 @@ fn create_dir(dir: &Path) -> Result<(), InstallError> {
     std::fs::create_dir_all(dir).map_err(io_error(dir))
 }
 
+/// The links that [`link_target`] follows: more is a loop.
+const MAX_LINKS: u32 = 40;
+
+/// Returns the file that a link names, through more links, also when it does not exist yet. A path
+/// that is not a link stays as it is.
+fn link_target(path: &Path) -> std::io::Result<PathBuf> {
+    let mut path = path.to_owned();
+    for _ in 0..MAX_LINKS {
+        if !path.is_symlink() {
+            return Ok(path);
+        }
+        // `join` replaces the directory when the target is absolute.
+        let target = std::fs::read_link(&path)?;
+        path = path.parent().unwrap_or(Path::new("")).join(target);
+    }
+    Err(std::io::Error::other("too many symbolic links"))
+}
+
 /// Writes a file through a temporary file, so a crash never leaves half a file. The file keeps its
-/// permissions, unless `access` gives others.
+/// permissions, unless `access` gives others. A link stays a link: the file that it names changes.
 pub(crate) fn write_file(
     path: &Path,
     text: &str,
     access: Option<Access>,
 ) -> Result<(), InstallError> {
+    let path = &link_target(path).map_err(io_error(path))?;
     let temporary = path.with_extension("inband-tmp");
-    std::fs::write(&temporary, text).map_err(io_error(&temporary))?;
-    match access {
-        Some(access) => platform::set_access(&temporary, access),
-        None => platform::copy_access(path, &temporary),
+    // A temporary file of a run that stopped can have other permissions.
+    match std::fs::remove_file(&temporary) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(io_error(&temporary)(error));
+        }
+        _ => {}
     }
-    .map_err(io_error(&temporary))?;
-    std::fs::rename(&temporary, path).map_err(io_error(path))
+    // Private from the start: the text can be a secret, and the mode comes after the text.
+    let private = path.exists() || access == Some(Access::Private);
+    let written = platform::create_new(&temporary, private)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))
+        .and_then(|()| match access {
+            Some(access) => platform::set_access(&temporary, access),
+            None => platform::copy_access(path, &temporary),
+        })
+        .map_err(io_error(&temporary))
+        .and_then(|()| std::fs::rename(&temporary, path).map_err(io_error(path)));
+    if written.is_err() {
+        // The first error is the useful one.
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
 }
 
 /// Reads a file, or returns `None` when it does not exist.
@@ -856,11 +919,33 @@ fn write_managed(
     Ok(())
 }
 
-/// Removes a file when it is a v1 file of InBand.
-fn remove_v1(path: &Path, report: &mut Report) -> Result<(), InstallError> {
-    if read_optional(path)?.is_some_and(|text| text.contains(V1_MARKER)) {
-        std::fs::remove_file(path).map_err(io_error(path))?;
-        report.say(format!("removed the v1 file {}", path.display()));
+/// Renames a v1 file of InBand, so its client does not read it any more. The user can have changed
+/// it, so it is never removed.
+fn set_aside(path: &Path, report: &mut Report) -> Result<(), InstallError> {
+    let copy = record::free_copy(path);
+    std::fs::rename(path, &copy).map_err(io_error(path))?;
+    report.say(format!(
+        "the v1 file {} is now {}",
+        path.display(),
+        copy.display()
+    ));
+    Ok(())
+}
+
+/// Sets a v1 command file of InBand aside. Another file that names the v1 tool is the user's.
+fn set_v1_command_aside(path: &Path, report: &mut Report) -> Result<(), InstallError> {
+    let Some(text) = read_optional(path)? else {
+        return Ok(());
+    };
+    if is_v1_team_command(&text) {
+        return set_aside(path, report);
+    }
+    if text.contains(V1_MARKER) {
+        report.say(format!("{} is yours, left untouched", path.display()));
+        report.todo.push(format!(
+            "{} names the v1 tool {V1_MARKER}, which is gone: change it",
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -917,16 +1002,10 @@ fn install_claude(
         say_backup(data, &settings_path, report)?;
     }
     let hooks_dir = dir.join("hooks");
-    for name in [
-        "inband-name.sh",
-        "inband-disconnect.sh",
-        "inband-mailcheck.sh",
-        "inband-compute-name.sh",
-        "inband-env.sh",
-    ] {
+    for name in V1_HOOK_FILES {
         let path = hooks_dir.join(name);
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(io_error(&path))?;
+        if path.symlink_metadata().is_ok() {
+            set_aside(&path, report)?;
         }
     }
     write_managed(dirs, &dir.join("commands"), report)?;
@@ -1040,8 +1119,8 @@ fn install_codex(
             .todo
             .push("Codex asks you to trust the new hooks on its next start".to_owned());
     }
-    remove_v1(&dir.join("prompts/lead.md"), report)?;
-    remove_codex_skills(dir, report)?;
+    set_v1_command_aside(&dir.join("prompts/lead.md"), report)?;
+    set_codex_skills_aside(dir, report)?;
 
     let shim = binary.display().to_string();
     let add = [
@@ -1144,7 +1223,7 @@ fn install_opencode(
 ) -> Result<(), InstallError> {
     let dir = &dirs.opencode();
     write_managed(dirs, dir, report)?;
-    remove_v1(&dir.join("commands/lead.md"), report)?;
+    set_v1_command_aside(&dir.join("commands/lead.md"), report)?;
 
     for name in ["opencode.json", "opencode.jsonc"] {
         let path = dir.join(name);
@@ -1183,18 +1262,16 @@ fn install_opencode(
     Ok(())
 }
 
-/// Removes the `$lead`, `$join` and `$solo` skills of an earlier version.
+/// Sets the `$lead`, `$join` and `$solo` skills of an earlier version aside: Codex reads a `SKILL.md`
+/// only.
 ///
 /// Codex gives the hooks `$lead x` without a skill, and Codex puts the description of each skill in
 /// the context of every session: a skill would only add text that an agent could change.
-fn remove_codex_skills(dir: &Path, report: &mut Report) -> Result<(), InstallError> {
+fn set_codex_skills_aside(dir: &Path, report: &mut Report) -> Result<(), InstallError> {
     for name in TEAM_COMMANDS {
-        let skill = dir.join(format!("skills/{name}"));
-        let file = skill.join("SKILL.md");
+        let file = dir.join(format!("skills/{name}/SKILL.md"));
         if read_optional(&file)?.is_some_and(|text| text.contains(CODEX_SKILL_MARKER)) {
-            std::fs::remove_file(&file).map_err(io_error(&file))?;
-            let _ = std::fs::remove_dir(&skill);
-            report.say(format!("removed the old skill {}", skill.display()));
+            set_aside(&file, report)?;
         }
     }
     Ok(())

@@ -54,6 +54,15 @@ fn free_suffix(data: &Path, path: &Path) -> Result<String, InstallError> {
         let suffix = suffix.as_ref().and_then(Value::as_str);
         return Ok(suffix.unwrap_or(BACKUP_SUFFIX).to_owned());
     }
+    Ok(new_suffix(path))
+}
+
+/// The path of a new copy of a file: the first name that no file has.
+pub(crate) fn free_copy(path: &Path) -> PathBuf {
+    with_suffix(path, &new_suffix(path))
+}
+
+fn new_suffix(path: &Path) -> String {
     let mut suffix = BACKUP_SUFFIX.to_owned();
     let mut number = 1_u32;
     // Not `exists`: a link to nothing is a file of the user too.
@@ -65,7 +74,7 @@ fn free_suffix(data: &Path, path: &Path) -> Result<String, InstallError> {
         };
         number += 1;
     }
-    Ok(suffix)
+    suffix
 }
 
 fn get(data: &Path, path: &Path, field: &str) -> Result<Option<Value>, InstallError> {
@@ -94,8 +103,12 @@ fn set(data: &Path, path: &Path, field: &str, value: Option<Value>) -> Result<()
     write_state(data, &state)
 }
 
-/// Records that the installer makes this file.
+/// Records that the installer makes this file. A link to nothing is the user's: the uninstall must
+/// not remove it.
 pub(crate) fn created(data: &Path, path: &Path) -> Result<(), InstallError> {
+    if path.is_symlink() {
+        return Ok(());
+    }
     set(data, path, CREATED, Some(json!(true)))
 }
 

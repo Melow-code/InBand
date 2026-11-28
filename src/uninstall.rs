@@ -17,11 +17,14 @@ use crate::install::{
     json_text, keep_line_ends, package_binary, read_json, read_optional, remove_hooks, write_file,
 };
 use crate::record;
-use crate::service::{DAEMON_LOG, Manager, STATE_FILE, Service, read_state, write_state};
+use crate::service::{
+    DAEMON_LOG, Manager, START_LOCK, STATE_FILE, Service, read_state, write_state,
+};
 
 /// The files of the daemon and of the installer in the data directory. `tokens.env` is the last:
 /// it marks a directory of InBand, so a run after a failure still finds it.
-const DATA_FILES: [&str; 7] = [
+const DATA_FILES: [&str; 8] = [
+    START_LOCK,
     DAEMON_LOG,
     "bridge.db-wal",
     "bridge.db-shm",

@@ -48,6 +48,20 @@ pub fn copy_access(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Creates a new file. With `private`, only the user can read it.
+///
+/// # Errors
+///
+/// Returns an error when the file exists or cannot be created.
+pub fn create_new(path: &Path, private: bool) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    if private {
+        options.mode(mode(Access::Private));
+    }
+    options.open(path)
+}
+
 /// Creates a file when it does not exist, and makes it private.
 ///
 /// # Errors

@@ -39,6 +39,12 @@ const V1_LEAD_MARKS: [&str; 2] = [
     "1. Call the agent-bridge tool `claim_lead` with `from` set to your mailbox for this session. The SessionStart hook gave you this mailbox.",
 ];
 
+/// How the only step of a v1 `/lead` command that names its tool starts, after and before the rename.
+const V1_COMMAND_STARTS: [&str; 2] = [
+    "1. Call the inband tool `claim_lead` with `from` set to ",
+    "1. Call the agent-bridge tool `claim_lead` with `from` set to ",
+];
+
 /// Returns `true` when `text` is a file that the v2 installer wrote: it has a full line that only
 /// such a file has. A file of the user that names InBand, or quotes a part of the line, has none.
 #[must_use]
@@ -56,6 +62,17 @@ pub fn is_written_by_inband(text: &str) -> bool {
 #[must_use]
 pub fn is_v1_lead(text: &str) -> bool {
     has_line(text, &V1_LEAD_MARKS)
+}
+
+/// Returns `true` when `text` is the `/lead` command of a v1 install of Codex or `OpenCode`: it has
+/// the first step of it, up to the mailbox.
+#[must_use]
+pub fn is_v1_team_command(text: &str) -> bool {
+    text.lines().any(|line| {
+        V1_COMMAND_STARTS
+            .iter()
+            .any(|start| line.starts_with(start))
+    })
 }
 
 fn has_line(text: &str, marks: &[&str]) -> bool {

@@ -102,7 +102,7 @@ if (-not (Get-ChildItem -LiteralPath $dir -Force)) { Remove-Item -LiteralPath $d
 ";
 
 /// Sets the `Run` value of the user, or removes it when `$value` is empty. Only a value of InBand
-/// is removed.
+/// is replaced or removed.
 const WINDOWS_RUN_KEY: &str = r"$ErrorActionPreference = 'Stop'
 try {
   $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
@@ -112,6 +112,8 @@ try {
     elseif (-not ([string]$old).Contains(' start --dir ')) { 'inband:kept' } else { $key.DeleteValue($name); 'inband:removed' }
   } elseif ($old -ceq $value) {
     'inband:present'
+  } elseif ($null -ne $old -and -not ([string]$old).Contains(' start --dir ')) {
+    'inband:kept'
   } else {
     $key.SetValue($name, $value, 'String'); 'inband:set'
   }
@@ -159,8 +161,17 @@ try {
 }
 ";
 
-/// The checks, 100 ms apart, that a daemon stopped.
-const STOP_TRIES: u32 = 50;
+/// The checks, 100 ms apart, that a daemon stopped. A daemon gives its open requests
+/// [`crate::daemon::SHUTDOWN_GRACE`], so the checks last longer.
+const STOP_TRIES: u32 = 100;
+/// The checks, 100 ms apart, that the port of a daemon that stopped is free.
+const PORT_TRIES: u32 = 20;
+/// The checks, 100 ms apart, that the daemon of [`start`] listens.
+const START_TRIES: u32 = 50;
+/// A text of the systemd unit of v1. A unit without it and without [`OURS_MARKER`] is the user's.
+const V1_UNIT_MARKER: &str = "Description=inband MCP daemon";
+/// The lock of [`start`], in the data directory: one start at a time.
+pub(crate) const START_LOCK: &str = "start.lock";
 
 /// The program that starts the daemon at login.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +249,70 @@ impl Service<'_> {
         }
     }
 
+    /// Stops the daemon that the user started, then checks that the port is free: the service
+    /// cannot listen on it while another program does, and that program would answer as if the
+    /// daemon had restarted. Returns `false`, with a failure in the report, when it is not free.
+    /// `again` is the command that starts the service later.
+    fn make_room(&self, again: &str, report: &mut Report) -> bool {
+        if self.manager != Manager::RunKey {
+            self.stop_unix(report);
+        }
+        let port = configured_port(self.data);
+        for attempt in 1..=PORT_TRIES {
+            if !self.runner.port_in_use(port) {
+                return true;
+            }
+            if attempt < PORT_TRIES {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        report.fail(format!(
+            "the daemon did NOT restart: another program listens on 127.0.0.1:{port}, for example \
+             a daemon that another binary or another user started. Stop it, then run: {again}"
+        ));
+        false
+    }
+
+    /// Tells that the daemon that runs is not the new one, when the installer does not start it.
+    /// Returns `false` when no daemon runs.
+    pub(crate) fn say_not_restarted(&self, report: &mut Report) -> bool {
+        let port = configured_port(self.data);
+        let running = self.runner.port_in_use(port);
+        if running {
+            report.todo.push(format!(
+                "A daemon already listens on 127.0.0.1:{port}. It did NOT restart: stop it, then \
+                 start it again ({} daemon)",
+                self.binary.display()
+            ));
+        }
+        running
+    }
+
+    /// Tells the user to start the daemon, without a service manager.
+    fn say_start(&self, report: &mut Report) {
+        if !self.say_not_restarted(report) {
+            report.todo.push(format!(
+                "Start the daemon yourself: {} daemon",
+                self.binary.display()
+            ));
+        }
+    }
+
+    /// Returns `true`, with a failure in the report, when a file of the user has the name of the
+    /// service file.
+    fn is_foreign(path: &Path, text: Option<&str>, report: &mut Report) -> bool {
+        let foreign =
+            text.is_some_and(|text| !text.contains(OURS_MARKER) && !text.contains(V1_UNIT_MARKER));
+        if foreign {
+            report.fail(format!(
+                "{} is yours, left untouched: the service is NOT installed. Move your file, then \
+                 run inband install again",
+                path.display()
+            ));
+        }
+        foreign
+    }
+
     /// Stops a daemon that the service manager does not own, or could not stop: one that
     /// `inband start` or the user started.
     fn stop_unix(&self, report: &mut Report) {
@@ -304,13 +379,14 @@ impl Service<'_> {
     fn install_systemd(&self, report: &mut Report) -> Result<(), InstallError> {
         let Some(systemctl) = self.runner.find("systemctl") else {
             report.say("no systemctl");
-            report.todo.push(format!(
-                "Start the daemon yourself: {} daemon",
-                self.binary.display()
-            ));
+            self.say_start(report);
             return Ok(());
         };
         let path = self.unit();
+        let before = read_optional(&path)?;
+        if Self::is_foreign(&path, before.as_deref(), report) {
+            return Ok(());
+        }
         let units = path.parent().unwrap_or(self.config_home);
         create_dir(units)?;
         // The service of an earlier name uses the same port.
@@ -329,20 +405,31 @@ impl Service<'_> {
         for args in [
             &["--user", "daemon-reload"][..],
             &["--user", "enable", NAME],
-            &["--user", "restart", NAME],
+            &["--user", "stop", NAME],
         ] {
-            let (ok, output) = self.runner.run(&systemctl, args);
-            if !ok {
-                report.fail(format!(
-                    "systemctl {} failed: {}",
-                    args.join(" "),
-                    output.trim()
-                ));
+            if !self.systemctl(&systemctl, args, report) {
                 return Ok(());
             }
         }
-        report.say("service inband enabled and restarted");
-        self.enable_linger(report)
+        if self.make_room("systemctl --user restart inband", report)
+            && self.systemctl(&systemctl, &["--user", "restart", NAME], report)
+        {
+            report.say("service inband enabled and restarted");
+        }
+        self.enable_linger(before.is_none(), report)
+    }
+
+    /// Runs `systemctl`. Returns `false` after a failure, which is in the report.
+    fn systemctl(&self, systemctl: &Path, args: &[&str], report: &mut Report) -> bool {
+        let (ok, output) = self.runner.run(systemctl, args);
+        if !ok {
+            report.fail(format!(
+                "systemctl {} failed: {}",
+                args.join(" "),
+                output.trim()
+            ));
+        }
+        ok
     }
 
     /// The user name for `loginctl`.
@@ -355,8 +442,8 @@ impl Service<'_> {
 
     /// Lets the services of the user run without a session, so the daemon survives the logout.
     /// The state file records a linger that the installer turned on: only that one goes at the
-    /// uninstall.
-    fn enable_linger(&self, report: &mut Report) -> Result<(), InstallError> {
+    /// uninstall. An upgrade does not turn it on: the user can have turned it off.
+    fn enable_linger(&self, first: bool, report: &mut Report) -> Result<(), InstallError> {
         let logout = "the daemon stops when your last session ends";
         let (Some(loginctl), Some(user)) = (self.runner.find("loginctl"), self.user()) else {
             report.say(format!("no loginctl or no USER: {logout}"));
@@ -368,6 +455,12 @@ impl Service<'_> {
         );
         if ok && output.trim() == "yes" {
             report.say("linger is on: the daemon runs after your logout");
+            return Ok(());
+        }
+        if !first {
+            report.say(format!(
+                "linger is off, left as it is: {logout}. To change it, run: loginctl enable-linger {user}"
+            ));
             return Ok(());
         }
         let (ok, output) = self.runner.run(&loginctl, &["enable-linger", user]);
@@ -479,13 +572,13 @@ impl Service<'_> {
     fn install_launchd(&self, report: &mut Report) -> Result<(), InstallError> {
         let Some(launchctl) = self.runner.find("launchctl") else {
             report.say("no launchctl");
-            report.todo.push(format!(
-                "Start the daemon yourself: {} daemon",
-                self.binary.display()
-            ));
+            self.say_start(report);
             return Ok(());
         };
         let path = self.plist();
+        if Self::is_foreign(&path, read_optional(&path)?.as_deref(), report) {
+            return Ok(());
+        }
         create_dir(path.parent().unwrap_or(self.home))?;
         let log = self.log();
         write_file(
@@ -505,6 +598,9 @@ impl Service<'_> {
         // A loaded agent keeps its old plist and binary: it goes out, then comes back.
         if self.runner.run(&launchctl, &["print", &target]).0 {
             self.runner.run(&launchctl, &["bootout", &target]);
+        }
+        if !self.make_room(&format!("launchctl bootstrap {domain} {plist}"), report) {
+            return Ok(());
         }
         let mut failure = String::new();
         for attempt in 1..=BOOTSTRAP_TRIES {
@@ -647,6 +743,10 @@ impl Service<'_> {
         match self.logon_command() {
             Ok(command) => {
                 match self.powershell(&[("name", NAME), ("value", &command)], WINDOWS_RUN_KEY) {
+                    Ok(mark) if mark == "kept" => report.fail(
+                        "the Run value inband is not from InBand, left untouched: the daemon does \
+                         NOT start at logon. Remove that value, then run inband install again",
+                    ),
                     Ok(_) => {
                         report.say("starts at each logon (Run key of the user, no administrator)");
                     }
@@ -655,7 +755,9 @@ impl Service<'_> {
             }
             Err(error) => report.fail(format!("cannot set the Run key: {error}")),
         }
-        if !self.stop_windows(report) {
+        if !self.stop_windows(report)
+            || !self.make_room(&format!("\"{}\" start", self.binary.display()), report)
+        {
             return;
         }
         let (bin, log, data) = (
@@ -854,6 +956,17 @@ pub fn health_hint(manager: Manager, binary: &Path, data: &Path) -> String {
     }
 }
 
+/// The version of the daemon in its `/health` answer, when it is not the version of this binary. A
+/// daemon before 2.1 gives none.
+#[must_use]
+pub fn other_version(health: &Value) -> Option<String> {
+    match health["version"].as_str() {
+        Some(env!("CARGO_PKG_VERSION")) => None,
+        Some(version) => Some(version.to_owned()),
+        None => Some("older than 2.1".to_owned()),
+    }
+}
+
 /// A path as one argument of a Windows command line. A Windows path has no `"`. A last `\` would
 /// escape the closing quote: `D:\` becomes `"D:\."`.
 fn windows_argument(path: &Path) -> String {
@@ -869,7 +982,7 @@ fn windows_argument(path: &Path) -> String {
 pub enum Started {
     /// A new daemon runs, with this process id.
     Spawned(u32),
-    /// A daemon already listens on this port: nothing started.
+    /// A program already listens on this port, usually the daemon: nothing started.
     Running(u16),
 }
 
@@ -878,15 +991,28 @@ pub enum Started {
 /// it starts nothing. The logon of Windows runs it through `inband start`: the `Run` key allows a
 /// short command only.
 ///
+/// It returns when the daemon listens, or after 5 s. A second start at the same time waits for the
+/// first one, then finds its daemon.
+///
 /// # Errors
 ///
-/// Returns an error when the log cannot be opened or the binary cannot start.
+/// Returns an error when the log cannot be opened, or the binary cannot start or ends at once.
 pub fn start(binary: &Path, data: &Path) -> std::io::Result<Started> {
     let port = configured_port(data);
     if port_in_use(port) {
         return Ok(Started::Running(port));
     }
     platform::create_private_dir(data)?;
+    // The lock goes with the handle, at the end of this function or of the process.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(data.join(START_LOCK))?;
+    lock.lock()?;
+    if port_in_use(port) {
+        return Ok(Started::Running(port));
+    }
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -901,7 +1027,19 @@ pub fn start(binary: &Path, data: &Path) -> std::io::Result<Started> {
         .stdout(log.try_clone()?)
         .stderr(log);
     platform::detach(&mut command);
-    Ok(Started::Spawned(command.spawn()?.id()))
+    let mut child = command.spawn()?;
+    for _ in 0..START_TRIES {
+        if let Some(status) = child.try_wait()? {
+            return Err(std::io::Error::other(format!(
+                "it ended at once ({status}), see {DAEMON_LOG}"
+            )));
+        }
+        if port_in_use(port) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Ok(Started::Spawned(child.id()))
 }
 
 /// The port of `config.json` in `data`, else the default port.
@@ -916,7 +1054,7 @@ fn configured_port(data: &Path) -> u16 {
 }
 
 /// Returns `true` when a program accepts connections on this port of the loopback address.
-fn port_in_use(port: u16) -> bool {
+pub(crate) fn port_in_use(port: u16) -> bool {
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(500)).is_ok()
 }
@@ -937,9 +1075,18 @@ fn with_variables(variables: &[(&str, &str)], script: &str) -> String {
     text
 }
 
-/// A text as one `PowerShell` string, with no expansion in it.
+/// A text as one `PowerShell` string, with no expansion in it. `PowerShell` ends the string at a
+/// curly quote too, and reads two of any of them as one.
 fn powershell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    let mut quoted = String::from("'");
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// The arguments that run a script: in base64 UTF-16, so no shell or quote changes it.

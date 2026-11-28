@@ -20,14 +20,17 @@ use crate::config::EnvMap;
 const PROGRAM_EXTENSIONS: [&str; 3] = ["exe", "cmd", "bat"];
 
 /// Windows gives the home directory in `USERPROFILE`, and writes the name `Path` as it likes.
+///
+/// `USERPROFILE` goes before `HOME`: Claude Code and Codex read it, and Git Bash can set `HOME` to
+/// another directory, for example `H:\` in a domain.
 pub(super) fn complete_env(env: &mut EnvMap) {
-    for (wanted, source) in [("HOME", "USERPROFILE"), ("PATH", "PATH")] {
-        if env.get(wanted).is_some_and(|value| !value.is_empty()) {
+    for (wanted, source, replaces) in [("HOME", "USERPROFILE", true), ("PATH", "PATH", false)] {
+        if !replaces && env.get(wanted).is_some_and(|value| !value.is_empty()) {
             continue;
         }
         let found = env
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(source))
+            .find(|(name, value)| name.eq_ignore_ascii_case(source) && !value.is_empty())
             .map(|(_, value)| value.clone());
         if let Some(value) = found {
             env.insert(wanted.to_owned(), value);
@@ -95,6 +98,15 @@ pub fn copy_access(_from: &Path, _to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Creates a new file, with the access list of its directory.
+///
+/// # Errors
+///
+/// Returns an error when the file exists or cannot be created.
+pub fn create_new(path: &Path, _private: bool) -> io::Result<fs::File> {
+    fs::File::create_new(path)
+}
+
 /// Creates a file when it does not exist, and gives it the access list of the current user only.
 ///
 /// # Errors
@@ -158,7 +170,13 @@ pub fn replace_executable(new: &Path, target: &Path) -> io::Result<()> {
     }
     let old = target.with_extension("old");
     match fs::remove_file(&old) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(io::Error::other(format!(
+                "{} is still in use ({error}): close your agents (Claude Code, Codex, OpenCode), \
+                 then run this again",
+                old.display()
+            )));
+        }
         _ => {}
     }
     fs::rename(target, &old)?;
@@ -274,6 +292,15 @@ mod tests {
         complete_env(&mut env);
         assert_eq!(env["HOME"], r"C:\Users\dev");
         assert_eq!(env["PATH"], r"C:\bin");
+        // The home of Git Bash is not the home of the clients.
+        env.insert("HOME".to_owned(), r"H:\".to_owned());
+        complete_env(&mut env);
+        assert_eq!(env["HOME"], r"C:\Users\dev");
+        // Without a profile, HOME is the only answer.
+        env.insert("USERPROFILE".to_owned(), String::new());
+        env.insert("HOME".to_owned(), r"H:\".to_owned());
+        complete_env(&mut env);
+        assert_eq!(env["HOME"], r"H:\");
     }
 
     #[test]

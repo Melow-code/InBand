@@ -189,7 +189,7 @@ fn v1_install(home: &Path) {
     );
     write(
         &home.join(".codex/prompts/lead.md"),
-        "Call the inband tool `claim_lead`",
+        "1. Call the inband tool `claim_lead` with `from` set to your canonical Codex mailbox (`codex-<full session uuid>`).\n",
     );
     write(
         &home.join(".codex/skills/lead/SKILL.md"),
@@ -206,7 +206,7 @@ fn v1_install(home: &Path) {
     );
     write(
         &home.join(".config/opencode/commands/lead.md"),
-        "Call the inband tool `claim_lead`",
+        "1. Call the agent-bridge tool `claim_lead` with `from` set to `opencode`.\n",
     );
 }
 
@@ -270,9 +270,19 @@ fn a_v1_install_is_migrated_and_the_files_of_the_user_are_kept() {
     assert_eq!(commands(&codex_hooks, "SessionStart").len(), 1);
     assert!(!home.join(".codex/prompts/lead.md").exists());
     assert!(
-        !home.join(".codex/skills/lead").exists(),
-        "the old InBand skill is gone"
+        !home.join(".codex/skills/lead/SKILL.md").exists(),
+        "the old InBand skill is set aside"
     );
+    // The user can have changed them: nothing of v1 is lost.
+    for copy in [
+        ".claude/hooks/inband-name.sh.bak",
+        ".codex/prompts/lead.md.bak",
+        ".codex/skills/lead/SKILL.md.bak",
+        ".config/opencode/commands/lead.md.bak",
+    ] {
+        assert!(home.join(copy).exists(), "{copy}");
+        assert!(slashes(&text).contains(copy), "{text}");
+    }
     assert!(home.join(".codex/skills/review/SKILL.md").exists());
 
     let opencode = json_file(&home.join(".config/opencode/opencode.json"));
@@ -833,5 +843,175 @@ fn a_bak_file_of_the_user_is_not_overwritten() {
         hook_file(&["mine"])
     );
     assert!(!with(&files[0], ".inband-3.bak").exists());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A command of the user that quotes the name of the v1 tool is not a v1 command.
+#[test]
+fn a_lead_command_of_the_user_that_quotes_the_v1_tool_stays() {
+    let home = home("v1-quote");
+    let mine = "My lead. The old one called `claim_lead` with `from` set to my mailbox.\n";
+    let files = [
+        ".codex/prompts/lead.md",
+        ".config/opencode/commands/lead.md",
+    ];
+    for file in files {
+        write(&home.join(file), mine);
+    }
+    let report = install(&options(&home, false), &FakeRunner::new(&[])).unwrap();
+    for file in files {
+        assert_eq!(std::fs::read_to_string(home.join(file)).unwrap(), mine);
+        assert!(
+            report
+                .todo
+                .iter()
+                .any(|item| slashes(item).contains(file) && item.contains("claim_lead")),
+            "{:?}",
+            report.todo
+        );
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A file that the user made again under a v1 name goes to a new copy: no copy is overwritten.
+#[test]
+fn a_v1_hook_file_never_replaces_another_copy() {
+    let home = home("v1-hooks");
+    let file = home.join(".claude/hooks/inband-name.sh");
+    for text in ["first", "second"] {
+        write(&file, text);
+        install(&options(&home, false), &FakeRunner::new(&[])).unwrap();
+    }
+    let read = |name: &str| std::fs::read_to_string(home.join(".claude/hooks").join(name)).unwrap();
+    assert!(!file.exists());
+    assert_eq!(read("inband-name.sh.bak"), "first");
+    assert_eq!(read("inband-name.sh.inband.bak"), "second");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The dotfiles of a user: a relative link, a link to a link, and a link to nothing.
+#[cfg(unix)]
+#[test]
+fn a_link_stays_a_link_and_its_file_changes() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let home = home("links");
+    let dotfiles = home.join("dotfiles");
+    write(&dotfiles.join("settings.json"), r#"{"model": "opus"}"#);
+    std::fs::set_permissions(
+        dotfiles.join("settings.json"),
+        std::fs::Permissions::from_mode(0o640),
+    )
+    .unwrap();
+    let settings = home.join(".claude/settings.json");
+    symlink("../dotfiles/middle.json", &settings).unwrap();
+    symlink("settings.json", dotfiles.join("middle.json")).unwrap();
+    let hooks = home.join(".codex/hooks.json");
+    symlink(dotfiles.join("hooks.json"), &hooks).unwrap();
+
+    install(&options(&home, false), &FakeRunner::new(&[])).unwrap();
+    for (link, target) in [(&settings, "settings.json"), (&hooks, "hooks.json")] {
+        assert!(link.is_symlink(), "{}", link.display());
+        let text = std::fs::read_to_string(dotfiles.join(target)).unwrap();
+        assert!(text.contains("hook c"), "{text}");
+    }
+    assert!(dotfiles.join("middle.json").is_symlink());
+    let mode = std::fs::metadata(dotfiles.join("settings.json"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o640);
+    let names: Vec<_> = std::fs::read_dir(&dotfiles)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(names.len(), 3, "no temporary file stays: {names:?}");
+
+    crate::uninstall::uninstall(
+        &crate::uninstall::UninstallOptions {
+            home: home.clone(),
+            env: options(&home, false).env,
+            purge: false,
+            current_exe: None,
+            manager: Manager::Systemd,
+        },
+        &FakeRunner::new(&[]),
+    );
+    assert!(settings.is_symlink() && hooks.is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(dotfiles.join("settings.json")).unwrap(),
+        r#"{"model": "opus"}"#
+    );
+    assert!(
+        dotfiles.join("hooks.json").exists(),
+        "InBand did not make the link"
+    );
+
+    // A loop is an error, not an endless search.
+    symlink("loop", home.join("loop")).unwrap();
+    assert!(write_file(&home.join("loop"), "x", None).is_err());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_file_has_the_usual_mode_and_a_stale_temporary_file_is_replaced() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = home("modes");
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let usual = home.join("usual");
+    std::fs::write(&usual, "x").unwrap();
+    let file = home.join("new.json");
+    let temporary = home.join("new.inband-tmp");
+    std::fs::write(&temporary, "a longer text of a run that stopped").unwrap();
+    write_file(&file, "new", None).unwrap();
+    assert_eq!(mode(&file), mode(&usual));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+    write_file(&file, "secret", Some(Access::Private)).unwrap();
+    assert_eq!(mode(&file), 0o600);
+    assert!(!temporary.exists());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The binary is already the new one: the other clients and the service must follow.
+#[test]
+fn a_bad_settings_file_does_not_stop_the_other_steps() {
+    let home = home("bad-settings");
+    write(&home.join(".claude/settings.json"), "{ // mine");
+    let runner = FakeRunner::new(&["systemctl"]);
+    let report = install(&options(&home, false), &runner).unwrap();
+    assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+    assert!(report.failures[0].contains("settings.json is not valid JSON"));
+    assert!(home.join(".codex/hooks.json").exists());
+    assert!(
+        runner
+            .calls()
+            .contains(&"/usr/bin/systemctl --user restart inband".to_owned())
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+        "{ // mine"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Without a service, the installer restarts nothing: it says so when a daemon runs.
+#[test]
+fn without_a_service_a_running_daemon_is_not_restarted_and_the_user_knows() {
+    let home = home("no-service");
+    let no_service = InstallOptions {
+        service: false,
+        ..options(&home, false)
+    };
+    let said = |report: &Report| {
+        report
+            .todo
+            .iter()
+            .any(|item| item.contains("did NOT restart"))
+    };
+    let runner = FakeRunner::new(&[]);
+    assert!(!said(&install(&no_service, &runner).unwrap()));
+    runner.busy_port(1);
+    assert!(said(&install(&no_service, &runner).unwrap()));
     let _ = std::fs::remove_dir_all(&home);
 }

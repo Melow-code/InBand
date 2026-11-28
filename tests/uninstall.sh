@@ -27,7 +27,9 @@ case $(uname -s) in
   MINGW* | MSYS* | CYGWIN*)
     HOME=$(cygpath -w "$ROOT")
     LOCALAPPDATA=$(cygpath -w "$ROOT/local")
-    export HOME LOCALAPPDATA
+    # inband, Claude Code and Codex read USERPROFILE, not HOME.
+    USERPROFILE=$HOME
+    export HOME LOCALAPPDATA USERPROFILE
     INSTALLED="$ROOT/local/Programs/inband/inband.exe"
     ;;
   Linux)

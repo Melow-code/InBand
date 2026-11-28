@@ -15,6 +15,8 @@ pub(crate) struct FakeRunner {
     replies: RefCell<Vec<(String, bool, String)>>,
     /// Replies that answer one command only, before the others.
     once: RefCell<Vec<(String, String)>>,
+    /// The checks of a port that find a program on it.
+    busy_port: std::cell::Cell<u32>,
 }
 
 impl FakeRunner {
@@ -24,6 +26,7 @@ impl FakeRunner {
             calls: RefCell::new(Vec::new()),
             replies: RefCell::new(Vec::new()),
             once: RefCell::new(Vec::new()),
+            busy_port: std::cell::Cell::new(0),
         }
     }
 
@@ -39,6 +42,11 @@ impl FakeRunner {
         self.once
             .borrow_mut()
             .push((part.to_owned(), output.to_owned()));
+    }
+
+    /// The next `checks` of a port find a program on it.
+    pub(crate) fn busy_port(&self, checks: u32) {
+        self.busy_port.set(checks);
     }
 
     pub(crate) fn calls(&self) -> Vec<String> {
@@ -78,6 +86,12 @@ impl Runner for FakeRunner {
         let line = command_line(program, args);
         self.calls.borrow_mut().push(format!("spawn {line}"));
         true
+    }
+
+    fn port_in_use(&self, _port: u16) -> bool {
+        let left = self.busy_port.get();
+        self.busy_port.set(left.saturating_sub(1));
+        left > 0
     }
 }
 
