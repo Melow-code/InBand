@@ -23,11 +23,14 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       # v0.0.0-test* are tags to test this workflow.
       - name: Check the tag
         id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
           tag="v$version"
@@ -37,6 +40,12 @@ jobs:
               "v$version" | "v$version"-* | v0.0.0-test*) ;;
               *) echo "the tag $tag is not the version $version of Cargo.toml" >&2; exit 1 ;;
             esac
+          fi
+          # The last step refuses too. Here, it costs no build.
+          if [ "$GITHUB_REF_TYPE" = tag ] \
+            && [ "$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)" = false ]; then
+            echo "the release $tag is already published" >&2
+            exit 1
           fi
           echo "version=$version" >>"$GITHUB_OUTPUT"
           echo "tag=$tag" >>"$GITHUB_OUTPUT"
@@ -66,7 +75,7 @@ jobs:
             rustflags: -C target-feature=+crt-static
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Install musl
         if: runner.os == 'Linux'
@@ -107,7 +116,13 @@ jobs:
             *) tar -czf ../${{ matrix.archive }} inband ;;
           esac
 
-      - name: Build the Windows installer
+      - name: Install Inno Setup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: packaging/windows/setup_inno.ps1
+
+      # Inno Setup signs the setup and its uninstaller while it builds.
+      - name: Build and sign the Windows installer
         if: runner.os == 'Windows'
         shell: pwsh
         env:
@@ -115,7 +130,7 @@ jobs:
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: packaging/windows/build.ps1 dist/inband.exe ${{ needs.version.outputs.version }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: build-${{ matrix.target }}
           path: |
@@ -128,9 +143,9 @@ jobs:
     needs: [version, build]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: build-*
           merge-multiple: true
@@ -145,19 +160,19 @@ jobs:
           (cd release && sha256sum inband-*.tar.gz inband-*.zip InBand-Setup.exe install.sh >SHA256SUMS && cat SHA256SUMS)
           sh packaging/render.sh release manifests "$GITHUB_REPOSITORY" "$TAG" "$VERSION"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release
           path: release
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: homebrew
           path: manifests/homebrew
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: winget
           path: manifests/winget
@@ -184,9 +199,9 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release
           path: release
@@ -232,7 +247,7 @@ jobs:
         shell: pwsh
         run: tests/windows_setup.ps1 "$PWD\release\InBand-Setup.exe" $env:VERSION
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: runner.os == 'Windows'
         with:
           name: winget
@@ -250,16 +265,34 @@ jobs:
 
   publish:
     needs: [version, verify]
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    # A public repository publishes no test tag.
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag'
+      && (github.event.repository.private || !startsWith(github.ref_name, 'v0.0.0-test'))
     runs-on: ubuntu-24.04
+    # Two runs of one tag do not publish at the same time.
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release
           path: release
 
+      # A signed statement that this workflow built the files: `gh attestation verify <file> --repo
+      # Melow-code/InBand`. Not for a private repository: its plan may have no attestations.
+      - name: Attest the files
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*
+
+      # The files of a published release never change. A draft is a run that failed: it starts again.
       # A draft until all files are there: the download links name the latest release.
       - name: Publish
         working-directory: release
@@ -270,7 +303,13 @@ jobs:
         run: |
           prerelease=
           case "$TAG" in *-*) prerelease=--prerelease ;; esac
-          gh release view "$TAG" >/dev/null 2>&1 \
-            || gh release create "$TAG" --verify-tag --draft --title "$TAG" --generate-notes $prerelease
-          gh release upload "$TAG" ./* --clobber
+          case "$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)" in
+            false) echo "the release $TAG is already published: make a new version" >&2; exit 1 ;;
+            true) gh release upload "$TAG" ./* --clobber ;;
+            # After an error of `view`, `create` refuses a release that exists.
+            *)
+              gh release create "$TAG" --verify-tag --draft --title "$TAG" --generate-notes $prerelease
+              gh release upload "$TAG" ./*
+              ;;
+          esac
           gh release edit "$TAG" --draft=false

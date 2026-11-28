@@ -21,5 +21,10 @@ try {
 } finally {
   Remove-Item -Force $pfx -ErrorAction SilentlyContinue
 }
-& $signtool.FullName sign /sha1 $certificate.Thumbprint /fd sha256 /tr http://timestamp.digicert.com /td sha256 @Files
-if ($LASTEXITCODE -ne 0) { throw "signtool failed: $LASTEXITCODE" }
+try {
+  & $signtool.FullName sign /sha1 $certificate.Thumbprint /fd sha256 /tr http://timestamp.digicert.com /td sha256 @Files
+  if ($LASTEXITCODE -ne 0) { throw "signtool failed: $LASTEXITCODE" }
+} finally {
+  # The steps that follow cannot use the key.
+  Remove-Item -Force -DeleteKey "Cert:\CurrentUser\My\$($certificate.Thumbprint)"
+}
