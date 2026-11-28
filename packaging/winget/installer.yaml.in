@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+PackageIdentifier: @PACKAGE@
+PackageVersion: @VERSION@
+InstallerType: inno
+Scope: user
+UpgradeBehavior: install
+ProductCode: '{7C2E4B0A-93D5-4F0E-8E57-1B6A2D9C4F31}_is1'
+InstallerSwitches:
+  Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+  SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART
+Commands:
+- inband
+Installers:
+- Architecture: x64
+  InstallerUrl: @BASE_URL@/InBand-Setup.exe
+  InstallerSha256: @SHA256_SETUP@
+ManifestType: installer
+ManifestVersion: 1.10.0

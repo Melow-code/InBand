@@ -1,0 +1,45 @@
+class Inband < Formula
+  desc "Local MCP message bus for Claude Code, Codex and OpenCode sessions"
+  homepage "https://github.com/@REPO@"
+  version "@VERSION@"
+  license "MIT"
+
+  on_macos do
+    on_arm do
+      url "@BASE_URL@/inband-aarch64-macos.tar.gz"
+      sha256 "@SHA256_AARCH64_MACOS@"
+    end
+    on_intel do
+      url "@BASE_URL@/inband-x86_64-macos.tar.gz"
+      sha256 "@SHA256_X86_64_MACOS@"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "@BASE_URL@/inband-aarch64-linux.tar.gz"
+      sha256 "@SHA256_AARCH64_LINUX@"
+    end
+    on_intel do
+      url "@BASE_URL@/inband-x86_64-linux.tar.gz"
+      sha256 "@SHA256_X86_64_LINUX@"
+    end
+  end
+
+  def install
+    bin.install "inband"
+  end
+
+  def caveats
+    <<~EOS
+      Connect your agents (Claude Code, Codex, OpenCode) and start the daemon:
+        inband install
+      Run it again after each upgrade. Before you remove the formula:
+        inband uninstall
+    EOS
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/inband --version")
+  end
+end

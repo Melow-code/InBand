@@ -1,0 +1,322 @@
+; The Windows installer of InBand: for the current user, without administrator rights.
+;
+; iscc /DAppVersion=2.0.0 /DBinary=C:\path\inband.exe /O<output directory> inband.iss
+; With /DSign, it also needs /Sinband=<sign command>, and the uninstaller is signed too.
+;
+; Silent use: InBand-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+;             unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/PURGE=1]
+; /PURGE=1 also removes the data (tokens, configuration, mail). Exit code 10 of the setup: the
+; files are installed, but `inband install` failed.
+
+#ifndef AppVersion
+  #error AppVersion is not set
+#endif
+#ifndef Binary
+  #error Binary is not set
+#endif
+; The numeric part of the version: the file properties of Windows take no "-rc1".
+#if Pos("-", AppVersion) > 0
+  #define NumericVersion Copy(AppVersion, 1, Pos("-", AppVersion) - 1)
+#else
+  #define NumericVersion AppVersion
+#endif
+
+[Setup]
+; Never change the AppId: an upgrade finds the installed version by it.
+AppId={{7C2E4B0A-93D5-4F0E-8E57-1B6A2D9C4F31}
+AppName=InBand
+AppVersion={#AppVersion}
+AppVerName=InBand {#AppVersion}
+AppPublisher=InBand
+AppPublisherURL=https://github.com/Melow-code/InBand
+VersionInfoVersion={#NumericVersion}
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+DefaultDirName={localappdata}\Programs\inband
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+UninstallDisplayName=InBand
+UninstallDisplayIcon={app}\inband.exe
+OutputBaseFilename=InBand-Setup
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+ChangesEnvironment=yes
+; The running daemon and shims keep the old binary (see KeepOldBinary).
+CloseApplications=no
+RestartApplications=no
+#ifdef Sign
+SignTool=inband
+SignedUninstaller=yes
+#endif
+
+[Files]
+Source: "{#Binary}"; DestDir: "{app}"; DestName: "inband.exe"; Flags: ignoreversion; BeforeInstall: KeepOldBinary
+
+[UninstallDelete]
+Type: files; Name: "{app}\inband.old"
+
+[Code]
+const
+  ExitInstallFailed = 10;
+  EnvironmentKey = 'Environment';
+
+var
+  InstallFailed: Boolean;
+  ReportPage: TOutputMsgMemoWizardPage;
+
+function Binary: String;
+begin
+  Result := ExpandConstant('{app}\inband.exe');
+end;
+
+function OldBinary: String;
+begin
+  Result := ExpandConstant('{app}\inband.old');
+end;
+
+{ Removes a file. Windows can hold a program for a moment after its end. }
+function Removed(const Path: String): Boolean;
+var
+  Tries: Integer;
+begin
+  for Tries := 1 to 10 do
+  begin
+    Result := not FileExists(Path) or DeleteFile(Path);
+    if Result then
+      Exit;
+    Sleep(500);
+  end;
+end;
+
+{ Runs inband with Params. Returns whether it succeeded. Report gets its output. }
+function RunInband(const Params: String; var Report: String): Boolean;
+var
+  Code, I: Integer;
+  Output: TExecOutput;
+begin
+  Result := False;
+  Report := '';
+  try
+    if ExecAndCaptureOutput(Binary, Params, ExpandConstant('{app}'), SW_SHOWNORMAL,
+      ewWaitUntilTerminated, Code, Output) then
+    begin
+      Result := Code = 0;
+      for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+        Report := Report + Output.StdOut[I] + #13#10;
+      for I := 0 to GetArrayLength(Output.StdErr) - 1 do
+        Report := Report + Output.StdErr[I] + #13#10;
+    end
+    else
+      Report := 'cannot run ' + Binary + ': ' + SysErrorMessage(Code);
+  except
+    Report := 'cannot run ' + Binary + ': ' + GetExceptionMessage;
+  end;
+  Log('inband ' + Params + #13#10 + Report);
+end;
+
+{ Returns the Path of the user without the directory of the application. }
+function PathWithoutApp(const Path: String): String;
+var
+  Rest, Part: String;
+  Split: Integer;
+begin
+  Result := '';
+  Rest := Path;
+  while Rest <> '' do
+  begin
+    Split := Pos(';', Rest);
+    if Split = 0 then
+      Split := Length(Rest) + 1;
+    Part := Copy(Rest, 1, Split - 1);
+    Rest := Copy(Rest, Split + 1, Length(Rest));
+    if (Part <> '') and
+      (CompareText(RemoveBackslashUnlessRoot(Part), ExpandConstant('{app}')) <> 0) then
+    begin
+      if Result <> '' then
+        Result := Result + ';';
+      Result := Result + Part;
+    end;
+  end;
+end;
+
+{ Returns whether the Path of the user has the directory of the application. }
+function PathHasApp(const Path: String): Boolean;
+begin
+  Result := Pos(';' + Lowercase(ExpandConstant('{app}')) + ';', ';' + Lowercase(Path) + ';') > 0;
+  if not Result then
+    Result := Pos(';' + Lowercase(ExpandConstant('{app}')) + '\;', ';' + Lowercase(Path) + ';') > 0;
+end;
+
+procedure AddToPath;
+var
+  Path: String;
+begin
+  if not RegQueryStringValue(HKCU, EnvironmentKey, 'Path', Path) then
+    Path := '';
+  if PathHasApp(Path) then
+    Exit;
+  if (Path <> '') and (Path[Length(Path)] <> ';') then
+    Path := Path + ';';
+  if not RegWriteExpandStringValue(HKCU, EnvironmentKey, 'Path', Path + ExpandConstant('{app}')) then
+    Log('cannot change the Path of the user');
+end;
+
+procedure RemoveFromPath;
+var
+  Path: String;
+begin
+  if not RegQueryStringValue(HKCU, EnvironmentKey, 'Path', Path) or not PathHasApp(Path) then
+    Exit;
+  Path := PathWithoutApp(Path);
+  if Path = '' then
+    RegDeleteValue(HKCU, EnvironmentKey, 'Path')
+  else
+    RegWriteExpandStringValue(HKCU, EnvironmentKey, 'Path', Path);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if FileExists(Binary) and not Removed(OldBinary) then
+    Result := 'A previous version of InBand still runs. Close your agents (Claude Code, Codex, ' +
+      'OpenCode), then run this setup again.';
+end;
+
+{ Windows does not overwrite a program that runs, but it can rename it. }
+procedure KeepOldBinary;
+begin
+  if FileExists(Binary) and not RenameFile(Binary, OldBinary) then
+    Log('cannot rename ' + Binary);
+end;
+
+procedure DeinitializeSetup;
+begin
+  { The copy of the new binary failed: put the previous one back. }
+  try
+    if FileExists(OldBinary) and not FileExists(Binary) then
+      RenameFile(OldBinary, Binary);
+  except
+    { The setup ended before it had a directory. }
+  end;
+end;
+
+procedure InitializeWizard;
+begin
+  ReportPage := CreateOutputMsgMemoPage(wpInstalling, 'InBand is connected to your agents',
+    'What the installation did, and what you still have to do.', '', '');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Report: String;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+  AddToPath;
+  InstallFailed := not RunInband('install --binary "' + Binary + '"', Report);
+  ReportPage.RichEditViewer.Text := Report;
+  if InstallFailed then
+  begin
+    ReportPage.Caption := 'InBand is not completely installed';
+    ReportPage.Description := 'A step failed. Correct the cause, then run: inband install --binary "' +
+      Binary + '"';
+  end;
+  { The daemon now runs the new binary. An agent that runs keeps the old one until its end. }
+  DeleteFile(OldBinary);
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := 0;
+  if InstallFailed then
+    Result := ExitInstallFailed;
+end;
+
+{ Asks whether the data goes too. Aborts the uninstall when the user cancels. }
+function AskPurge: Boolean;
+var
+  Form: TSetupForm;
+  Text: TNewStaticText;
+  Check: TNewCheckBox;
+  OK, Cancel: TNewButton;
+begin
+  Form := CreateCustomForm(ScaleX(420), ScaleY(150), False, False);
+  try
+    Form.Caption := 'Uninstall InBand';
+
+    Text := TNewStaticText.Create(Form);
+    Text.Parent := Form;
+    Text.SetBounds(ScaleX(16), ScaleY(16), Form.ClientWidth - ScaleX(32), ScaleY(40));
+    Text.AutoSize := False;
+    Text.WordWrap := True;
+    Text.Caption := 'Close your agents (Claude Code, Codex, OpenCode) first. Your data stays on ' +
+      'this computer unless you check the box.';
+
+    Check := TNewCheckBox.Create(Form);
+    Check.Parent := Form;
+    Check.SetBounds(ScaleX(16), ScaleY(66), Form.ClientWidth - ScaleX(32), ScaleY(20));
+    Check.Caption := 'Also remove my data (tokens, configuration, mail, logs)';
+    Check.Checked := False;
+
+    OK := TNewButton.Create(Form);
+    OK.Parent := Form;
+    OK.SetBounds(Form.ClientWidth - ScaleX(16 + 90 + 8 + 90), ScaleY(110), ScaleX(90), ScaleY(25));
+    OK.Caption := 'Uninstall';
+    OK.ModalResult := mrOk;
+    OK.Default := True;
+
+    Cancel := TNewButton.Create(Form);
+    Cancel.Parent := Form;
+    Cancel.SetBounds(Form.ClientWidth - ScaleX(16 + 90), ScaleY(110), ScaleX(90), ScaleY(25));
+    Cancel.Caption := 'Cancel';
+    Cancel.ModalResult := mrCancel;
+    Cancel.Cancel := True;
+
+    if Form.ShowModal <> mrOk then
+      Abort;
+    Result := Check.Checked;
+  finally
+    Form.Free;
+  end;
+end;
+
+{ `inband uninstall` with a retry. The uninstall aborts when it does not succeed, so the entry in
+  the Apps list stays for another try. }
+procedure Disconnect(const Params: String);
+var
+  Report: String;
+begin
+  while FileExists(Binary) do
+  begin
+    if RunInband(Params, Report) then
+    begin
+      { The binary is the last to go: another try needs it. }
+      if Removed(OldBinary) and Removed(Binary) then
+        Exit;
+      Report := 'InBand is in use. Close your agents (Claude Code, Codex, OpenCode).';
+      Log(Report);
+    end;
+    if SuppressibleMsgBox('InBand is not removed yet.' + #13#10#13#10 + Report, mbError,
+      MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then
+      Abort;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Purge: Boolean;
+begin
+  if CurUninstallStep <> usUninstall then
+    Exit;
+  if UninstallSilent then
+    Purge := ExpandConstant('{param:PURGE|0}') = '1'
+  else
+    Purge := AskPurge;
+  if Purge then
+    Disconnect('uninstall --purge')
+  else
+    Disconnect('uninstall');
+  RemoveFromPath;
+end;
