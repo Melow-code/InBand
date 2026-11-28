@@ -456,3 +456,91 @@ fn running_it_again_restores_a_changed_file() {
     install(&options(&home, false), &FakeRunner::new(&[])).unwrap();
     assert_eq!(std::fs::read_to_string(&lead).unwrap(), original);
 }
+
+#[test]
+fn json_text_keeps_the_order_the_indent_and_the_line_ends() {
+    let before = "{\r\n    \"z\": 1,\r\n    \"a\": [\r\n        2\r\n    ]\r\n}\r\n";
+    let value: Value = serde_json::from_str(before).unwrap();
+    assert_eq!(json_text(Some(before), &value), before);
+    let tabs = "{\n\t\"z\": {\n\t\t\"b\": 1,\n\t\t\"a\": 2\n\t}\n}\n";
+    let value: Value = serde_json::from_str(tabs).unwrap();
+    assert_eq!(json_text(Some(tabs), &value), tabs);
+    let one_line = r#"{"z": 1, "a": 2}"#;
+    let value: Value = serde_json::from_str(one_line).unwrap();
+    assert_eq!(
+        json_text(Some(one_line), &value),
+        "{\n  \"z\": 1,\n  \"a\": 2\n}\n"
+    );
+    assert_eq!(json_text(None, &value), "{\n  \"z\": 1,\n  \"a\": 2\n}\n");
+}
+
+/// The JSON files of the user keep their key order, their tab indent, their CRLF line ends and
+/// their empty hook events: only the hooks of InBand are added, and a second install changes
+/// nothing.
+#[test]
+fn the_json_files_of_the_user_keep_their_order_indent_and_line_ends() {
+    let home = home("order");
+    let crlf = |text: &str| text.replace('\n', "\r\n");
+    let user_hooks = "{\n\t\"zeta\": 1,\n\t\"model\": \"opus\",\n\t\"hooks\": {\n\t\t\"Stop\": [\n\t\t\t{\n\t\t\t\t\"hooks\": [\n\t\t\t\t\t{\n\t\t\t\t\t\t\"type\": \"command\",\n\t\t\t\t\t\t\"command\": \"notify-send done\"\n\t\t\t\t\t}\n\t\t\t\t]\n\t\t\t}\n\t\t],\n\t\t\"PreToolUse\": []";
+    let user_end =
+        "\n\t},\n\t\"alpha\": {\n\t\t\"y\": true,\n\t\t\"b\": [],\n\t\t\"a\": null\n\t}\n}\n";
+    let settings = home.join(".claude/settings.json");
+    write(&settings, &crlf(&format!("{user_hooks}{user_end}")));
+    let opencode = home.join(".config/opencode/opencode.json");
+    let opencode_kept = "{\n    \"theme\": \"x\",\n    \"mcp\": {\n        \"zz\": {\n            \"type\": \"local\"\n        },\n        \"aa\": {\n            \"type\": \"remote\"\n        }\n    },\n    \"agent\": {}\n}\n";
+    write(
+        &opencode,
+        &crlf(&opencode_kept.replace(
+            "        },\n        \"aa\"",
+            "        },\n        \"inband\": {\n            \"type\": \"remote\"\n        },\n        \"aa\"",
+        )),
+    );
+
+    let runner = FakeRunner::new(&[]);
+    install(&options(&home, false), &runner).unwrap();
+    let command = format!("'{}' hook claude", home.join(".local/bin/inband").display());
+    let mut ours = String::new();
+    for (event, timeout) in [
+        ("SessionStart", 10),
+        ("UserPromptSubmit", 10),
+        ("PostToolUse", 5),
+        ("SessionEnd", 5),
+    ] {
+        write!(
+            ours,
+            ",\n\t\t\"{event}\": [\n\t\t\t{{\n\t\t\t\t\"hooks\": [\n\t\t\t\t\t{{\n\t\t\t\t\t\t\"type\": \"command\",\n\t\t\t\t\t\t\"command\": \"{command}\",\n\t\t\t\t\t\t\"timeout\": {timeout}\n\t\t\t\t\t}}\n\t\t\t\t]\n\t\t\t}}\n\t\t]"
+        )
+        .unwrap();
+    }
+    let expected = crlf(&format!("{user_hooks}{ours}{user_end}"));
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), expected);
+    assert_eq!(
+        std::fs::read_to_string(&opencode).unwrap(),
+        crlf(opencode_kept)
+    );
+
+    install(&options(&home, false), &runner).unwrap();
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), expected);
+    assert_eq!(
+        std::fs::read_to_string(&opencode).unwrap(),
+        crlf(opencode_kept)
+    );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The Codex config keeps its line ends and a missing final line end.
+#[test]
+fn the_codex_config_keeps_its_line_ends() {
+    let home = home("codex-crlf");
+    let config = home.join(".codex/config.toml");
+    write(
+        &config,
+        "model = \"o4\"\r\n\r\n[mcp_servers.inband]\r\ncommand = \"/b/inband\"",
+    );
+    approve_codex_tools(&config, &mut Report::default()).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        "model = \"o4\"\r\n\r\n[mcp_servers.inband]\r\ndefault_tools_approval_mode = \"approve\"\r\ncommand = \"/b/inband\""
+    );
+    std::fs::remove_dir_all(home).unwrap();
+}
