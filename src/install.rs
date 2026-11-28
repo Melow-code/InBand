@@ -266,12 +266,9 @@ fn read_json(path: &Path) -> Result<(Option<String>, Value), InstallError> {
 }
 
 /// Writes a JSON object when it changed, after a `.bak` copy of the previous file. Returns `true`
-/// when the file changed.
+/// when the file changed. The file keeps its key order, its indent and its line ends.
 fn write_json(path: &Path, before: Option<&str>, value: &Value) -> Result<bool, InstallError> {
-    let text = format!(
-        "{}\n",
-        serde_json::to_string_pretty(value).unwrap_or_default()
-    );
+    let text = json_text(before, value);
     if before == Some(text.as_str()) {
         return Ok(false);
     }
@@ -284,6 +281,39 @@ fn write_json(path: &Path, before: Option<&str>, value: &Value) -> Result<bool, 
     }
     write_file(path, &text, None)?;
     Ok(true)
+}
+
+/// Returns the text of `value` for a file whose previous text is `before`: pretty JSON with the
+/// indent and the line ends of `before`, and a final line end. The keys keep their order, because
+/// `serde_json` has the `preserve_order` feature.
+fn json_text(before: Option<&str>, value: &Value) -> String {
+    let indent = before.and_then(json_indent).unwrap_or("  ");
+    let formatter = serde_json::ser::PrettyFormatter::with_indent(indent.as_bytes());
+    let mut bytes = Vec::new();
+    let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, formatter);
+    // A `Value` always serializes, and the serializer writes UTF-8.
+    let _ = serde::Serialize::serialize(value, &mut serializer);
+    let mut text = String::from_utf8(bytes).unwrap_or_default();
+    text.push('\n');
+    keep_line_ends(before, text)
+}
+
+/// Returns the indent of the first indented line of a JSON text, when it is only spaces or only
+/// tabs. A file on one line has none.
+fn json_indent(text: &str) -> Option<&str> {
+    let line = text.lines().skip(1).find(|line| !line.trim().is_empty())?;
+    let indent = &line[..line.len() - line.trim_start().len()];
+    let one_kind = indent.bytes().all(|b| b == b' ') || indent.bytes().all(|b| b == b'\t');
+    (!indent.is_empty() && one_kind).then_some(indent)
+}
+
+/// Gives `text`, written with `\n`, the `\r\n` line ends of `before` when it has them.
+fn keep_line_ends(before: Option<&str>, text: String) -> String {
+    if before.is_some_and(|before| before.contains("\r\n")) {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        text
+    }
 }
 
 /// Copies the binary to `~/.local/bin/inband` through a temporary file, so the running daemons and
@@ -373,7 +403,7 @@ fn migrate_config(config: &mut Value) -> Vec<String> {
     let Some(fields) = config.as_object_mut() else {
         return changes;
     };
-    if fields.remove("routing").is_some() {
+    if fields.shift_remove("routing").is_some() {
         changes.push("removed routing: teams replace the mesh mode".to_owned());
     }
     let auth = fields
@@ -484,10 +514,12 @@ fn set_hooks(
     let Some(hooks) = hooks.as_object_mut() else {
         return 0;
     };
-    for groups in hooks.values_mut() {
+    let mut emptied = Vec::new();
+    for (event, groups) in hooks.iter_mut() {
         let Some(groups) = groups.as_array_mut() else {
             continue;
         };
+        let had_groups = !groups.is_empty();
         groups.retain_mut(|group| {
             let Some(list) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
                 return true;
@@ -497,6 +529,9 @@ fn set_hooks(
             removed += before - list.len();
             !list.is_empty()
         });
+        if had_groups && groups.is_empty() {
+            emptied.push(event.clone());
+        }
     }
     for (event, hook) in events {
         let groups = hooks.entry(*event).or_insert_with(|| json!([]));
@@ -504,7 +539,13 @@ fn set_hooks(
             groups.push(json!({ "hooks": [hook] }));
         }
     }
-    hooks.retain(|_, groups| groups.as_array().is_none_or(|groups| !groups.is_empty()));
+    // Only the events that held nothing but old hooks of InBand go; an empty event of the user
+    // stays.
+    for event in &emptied {
+        if hooks[event].as_array().is_some_and(Vec::is_empty) {
+            hooks.shift_remove(event);
+        }
+    }
     removed
 }
 
@@ -722,8 +763,10 @@ fn approve_codex_tools(path: &Path, report: &mut Report) -> Result<(), InstallEr
     }
     lines.insert(start + 1, APPROVE);
     let mut updated = lines.join("\n");
-    updated.push('\n');
-    write_file(path, &updated, None)?;
+    if text.ends_with('\n') {
+        updated.push('\n');
+    }
+    write_file(path, &keep_line_ends(Some(&text), updated), None)?;
     report.say("the InBand tools run without approval prompts");
     Ok(())
 }
@@ -757,7 +800,7 @@ fn install_opencode(dirs: &ClientDirs, report: &mut Report) -> Result<(), Instal
         let removed = config
             .get_mut("mcp")
             .and_then(Value::as_object_mut)
-            .and_then(|servers| servers.remove("inband"))
+            .and_then(|servers| servers.shift_remove("inband"))
             .is_some();
         if removed {
             write_json(&path, Some(&text), &config)?;
