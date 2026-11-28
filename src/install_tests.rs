@@ -141,8 +141,8 @@ fn a_fresh_install_sets_up_the_daemon_and_every_client() {
     let plugin = std::fs::read_to_string(home.join(".config/opencode/plugin/inband.js")).unwrap();
     assert!(
         plugin.contains(&format!(
-            "process.env.INBAND_BIN || \"{}\"",
-            binary.display()
+            "process.env.INBAND_BIN || {}",
+            json!(binary.display().to_string())
         )),
         "the plugin runs the installed binary"
     );

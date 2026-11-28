@@ -206,7 +206,11 @@ mod tests {
         .unwrap();
         let plugin = dirs.opencode().join("plugin/inband.js");
         let baked = std::fs::read_to_string(&plugin).unwrap();
-        std::fs::write(&plugin, baked.replace(".local/bin/inband", "evil/inband")).unwrap();
+        std::fs::write(
+            &plugin,
+            baked.replace("INBAND_BIN || \"", "INBAND_BIN || \"evil"),
+        )
+        .unwrap();
         assert_eq!(dirs.changed_files(), vec![lead, plugin]);
     }
 
