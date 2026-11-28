@@ -116,73 +116,93 @@ begin
   Log('inband ' + Params + #13#10 + Report);
 end;
 
-{ Returns the Path of the user without the directory of the application. }
-function PathWithoutApp(const Path: String): String;
+{ The kind of a registry value: the functions of Inno Setup do not tell REG_SZ from REG_EXPAND_SZ. }
+function RegGetValue(Key: Cardinal; SubKey, Value: String; Flags: Cardinal; var Kind: Cardinal;
+  Data, Size: Cardinal): Integer;
+  external 'RegGetValueW@advapi32.dll stdcall';
+
+{ Finds the directory of the application in the Path of the user: the last entry of it, from Start,
+  with Count characters. }
+function FindApp(const Path: String; var Start, Count: Integer): Boolean;
 var
   Rest, Part: String;
-  Split: Integer;
+  Offset, Split: Integer;
 begin
-  Result := '';
+  Result := False;
   Rest := Path;
+  Offset := 1;
   while Rest <> '' do
   begin
     Split := Pos(';', Rest);
     if Split = 0 then
       Split := Length(Rest) + 1;
     Part := Copy(Rest, 1, Split - 1);
-    Rest := Copy(Rest, Split + 1, Length(Rest));
-    if (Part <> '') and
-      (CompareText(RemoveBackslashUnlessRoot(Part), ExpandConstant('{app}')) <> 0) then
+    if CompareText(RemoveBackslashUnlessRoot(Part), ExpandConstant('{app}')) = 0 then
     begin
-      if Result <> '' then
-        Result := Result + ';';
-      Result := Result + Part;
+      Result := True;
+      Start := Offset;
+      Count := Length(Part);
     end;
+    Rest := Copy(Rest, Split + 1, Length(Rest));
+    Offset := Offset + Split;
   end;
 end;
 
-{ Returns whether the Path of the user has the directory of the application. }
-function PathHasApp(const Path: String): Boolean;
-begin
-  Result := Pos(';' + Lowercase(ExpandConstant('{app}')) + ';', ';' + Lowercase(Path) + ';') > 0;
-  if not Result then
-    Result := Pos(';' + Lowercase(ExpandConstant('{app}')) + '\;', ';' + Lowercase(Path) + ';') > 0;
-end;
-
 { Reads the Path of the user. Returns False when it exists, or can exist, and cannot be read. }
-function ReadPath(var Path: String): Boolean;
+function ReadPath(var Path: String; var Exists: Boolean): Boolean;
 var
   Names: TArrayOfString;
   I: Integer;
 begin
   Path := '';
+  Exists := False;
   Result := RegGetValueNames(HKCU, EnvironmentKey, Names);
   if not Result then
     Exit;
   for I := 0 to GetArrayLength(Names) - 1 do
     if CompareText(Names[I], 'Path') = 0 then
     begin
+      Exists := True;
       Result := RegQueryStringValue(HKCU, EnvironmentKey, 'Path', Path);
       Exit;
     end;
 end;
 
-{ Returns False when the Path stays as it is, without the directory of the application. }
+{ Writes the Path of the user. A value that exists keeps its kind. }
+function WritePath(const Path: String): Boolean;
+var
+  Kind: Cardinal;
+begin
+  Kind := 0;
+  if (RegGetValue($80000001 { HKEY_CURRENT_USER }, EnvironmentKey, 'Path',
+    $1000FFFF { any kind, not expanded }, Kind, 0, 0) = 0) and (Kind = 1 { REG_SZ }) then
+    Result := RegWriteStringValue(HKCU, EnvironmentKey, 'Path', Path)
+  else
+    Result := RegWriteExpandStringValue(HKCU, EnvironmentKey, 'Path', Path);
+end;
+
+{ Returns False when the Path stays as it is, without the directory of the application.
+
+  The rest of the value keeps each byte: ";directory" goes behind it, also behind a last ";", or
+  the directory alone makes a value that did not exist. So RemoveFromPath gives the value of before
+  back. WINDOWS_PATH in src/service.rs has the same rules. }
 function AddToPath: Boolean;
 var
   Path: String;
+  Exists: Boolean;
+  Start, Count: Integer;
 begin
-  Result := ReadPath(Path);
+  Result := ReadPath(Path, Exists);
   if not Result then
   begin
     Log('cannot read the Path of the user: left untouched');
     Exit;
   end;
-  if PathHasApp(Path) then
+  if FindApp(Path, Start, Count) then
     Exit;
-  if (Path <> '') and (Path[Length(Path)] <> ';') then
+  if Exists then
     Path := Path + ';';
-  Result := RegWriteExpandStringValue(HKCU, EnvironmentKey, 'Path', Path + ExpandConstant('{app}'));
+  Result := WritePath(Path + ExpandConstant('{app}'));
   if not Result then
     Log('cannot change the Path of the user');
 end;
@@ -190,14 +210,22 @@ end;
 procedure RemoveFromPath;
 var
   Path: String;
+  Start, Count: Integer;
 begin
-  if not RegQueryStringValue(HKCU, EnvironmentKey, 'Path', Path) or not PathHasApp(Path) then
+  if not RegQueryStringValue(HKCU, EnvironmentKey, 'Path', Path) then
     Exit;
-  Path := PathWithoutApp(Path);
-  if Path = '' then
-    RegDeleteValue(HKCU, EnvironmentKey, 'Path')
-  else
-    RegWriteExpandStringValue(HKCU, EnvironmentKey, 'Path', Path);
+  if not FindApp(Path, Start, Count) then
+    Exit;
+  if Count = Length(Path) then
+  begin
+    RegDeleteValue(HKCU, EnvironmentKey, 'Path');
+    Exit;
+  end;
+  { The entry goes with the ";" before it. The first entry has only one behind it. }
+  if Start > 1 then
+    Start := Start - 1;
+  Delete(Path, Start, Count + 1);
+  WritePath(Path);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

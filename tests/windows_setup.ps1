@@ -76,12 +76,22 @@ foreach ($file in $before.Keys) {
   New-Item -ItemType Directory -Force (Split-Path $file) | Out-Null
   [IO.File]::WriteAllText($file, $before[$file])
 }
-$pathBefore = Get-UserPath
+# The Path of the user, before InBand. Each text must come back byte for byte, and with its kind.
+$pathOfMachine = Get-UserPath
+function Get-PathKind { if ($null -ne (Get-UserPath)) { [string](Get-Item 'HKCU:\Environment').GetValueKind('Path') } }
+function Set-PathBefore($text, $kind) {
+  if ($null -eq $text) { Remove-ItemProperty 'HKCU:\Environment' Path -ErrorAction SilentlyContinue }
+  else { New-ItemProperty 'HKCU:\Environment' Path -Value $text -PropertyType $kind -Force | Out-Null }
+  $script:pathBefore = $text
+  $script:kindBefore = $kind
+  if ((Get-UserPath) -cne $text -or (Get-PathKind) -ne $kind) { Fail "cannot set the Path: $(Get-PathKind) $(Get-UserPath)" }
+}
 function Assert-Clean {
   if (Test-Path $app) { Get-ChildItem -Recurse $app | Out-Host; Fail "$app stays" }
   if (Get-Entry) { Fail 'the entry in the Apps list stays' }
   if ((Get-ItemProperty $runKey).inband) { Fail 'the Run key stays' }
-  if ((Get-UserPath) -cne $pathBefore) { Fail "Path is $(Get-UserPath), was $pathBefore" }
+  $path = Get-UserPath
+  if ($path -cne $pathBefore -or (Get-PathKind) -ne $kindBefore) { Fail "Path is [$(Get-PathKind) $path], was [$kindBefore $pathBefore]" }
   if (Get-Process inband -ErrorAction SilentlyContinue) { Fail 'a process stays' }
   foreach ($file in $before.Keys) {
     if ([IO.File]::ReadAllText($file) -cne $before[$file]) { Get-Content $file | Out-Host; Fail "$file is not as before" }
@@ -94,20 +104,36 @@ function Assert-Clean {
 }
 
 '== Install'
+Set-PathBefore '%USERPROFILE%\AppData\Local\Microsoft\WindowsApps;' 'ExpandString'
 if ((Invoke-Program $Setup $silent 'install') -ne 0) { Fail 'the setup failed' }
 if ((& $bin --version) -ne "inband $Version") { Fail 'wrong version' }
 $entry = Get-Entry
 if ($entry.DisplayVersion -ne $Version) { Fail "the Apps list has version $($entry.DisplayVersion)" }
 if (-not (Get-ItemProperty $runKey).inband) { Fail 'no Run key' }
-if ((Get-UserPath) -notlike "*;$app") { Fail "not on the Path: $(Get-UserPath)" }
+if ((Get-UserPath) -cne "$pathBefore;$app") { Fail "not on the Path: $(Get-UserPath)" }
 if (-not (Get-Content -Raw $claude).Contains('Programs/inband/inband.exe')) { Fail 'no hook in Claude Code' }
 Assert-Daemon
 $tokens = Get-Content -Raw (Join-Path $data 'tokens.env')
 
-'== Upgrade while a shim runs'
+'== Upgrade while a shim runs, and the daemon of another data directory'
 $shim = Start-Shim
+$otherData = Join-Path $logs 'other'
+New-Item -ItemType Directory $otherData | Out-Null
+(Get-Content -Raw (Join-Path $data 'config.json')) -replace '7447', '17447' | Set-Content (Join-Path $otherData 'config.json')
+Copy-Item (Join-Path $data 'tokens.env') $otherData
+$env:INBAND_HOME = $otherData
+$other = Start-Process $bin -ArgumentList 'daemon' -PassThru -WindowStyle Hidden
+Remove-Item Env:INBAND_HOME
+Start-Sleep 3
+if ($other.HasExited) { Fail 'the other daemon does not run' }
 if ((Invoke-Program $Setup $silent 'upgrade') -ne 0) { Fail 'the upgrade failed' }
 if ($shim.HasExited) { Fail 'the upgrade stopped the shim' }
+if ($other.HasExited) { Fail 'the upgrade stopped the daemon of another data directory' }
+$otherStart = $other.StartTime
+$other.Kill()
+$other.WaitForExit()
+$ours = @(Get-Process inband | Where-Object Id -ne $shim.Id)
+if ($ours.Count -ne 1 -or $ours[0].StartTime -lt $otherStart) { $ours | Out-Host; Fail 'the daemon did not restart' }
 if (-not (Test-Path (Join-Path $app 'inband.old'))) { Fail 'the shim does not keep the old binary' }
 if (@((Get-UserPath) -split ';' | Where-Object { $_ -eq $app }).Count -ne 1) { Fail "Path: $(Get-UserPath)" }
 if (@(Get-Entry).Count -ne 1) { Fail 'two entries in the Apps list' }
@@ -125,7 +151,8 @@ if ((Invoke-Uninstall @() 'uninstall' $true) -ne 0) { Fail 'the uninstall failed
 Assert-Clean
 if ((Get-Content -Raw (Join-Path $data 'tokens.env')) -cne $tokens) { Fail 'the tokens are not kept' }
 
-'== Install again, then uninstall with the data'
+'== Install again, then uninstall with the data. The Path is empty'
+Set-PathBefore '' 'String'
 if ((Invoke-Program $Setup $silent 'reinstall') -ne 0) { Fail 'the setup failed' }
 Assert-Daemon
 if ((Get-Content -Raw (Join-Path $data 'tokens.env')) -cne $tokens) { Fail 'the tokens changed' }
@@ -136,11 +163,20 @@ Assert-Clean
 if (Test-Path $data) { Get-ChildItem $data | Out-Host; Fail "$data stays" }
 
 '== A failed step: the setup says so, and the uninstall still works'
+Set-PathBefore ';;C:\a b;;C:\c\;;' 'String'
 [IO.File]::WriteAllText($claude, '{')
 if ((Invoke-Program $Setup $silent 'failed-step') -ne 10) { Fail 'not the exit code 10' }
 [IO.File]::WriteAllText($claude, $before[$claude])
 if ((Invoke-Uninstall @('/PURGE=1') 'last-uninstall' $true) -ne 0) { Fail 'the uninstall failed' }
 Assert-Clean
 if (Test-Path $data) { Fail "$data stays" }
+
+'== A user without a Path'
+Set-PathBefore $null $null
+if ((Invoke-Program $Setup $silent 'no-path') -ne 0) { Fail 'the setup failed' }
+if ((Get-UserPath) -cne $app) { Fail "not on the Path: $(Get-UserPath)" }
+if ((Invoke-Uninstall @('/PURGE=1') 'no-path-uninstall' $true) -ne 0) { Fail 'the uninstall failed' }
+Assert-Clean
+if ($null -ne $pathOfMachine) { Set-PathBefore $pathOfMachine 'ExpandString' }
 Remove-Item -Recurse $logs
 'setup: OK'
