@@ -1,6 +1,6 @@
 ; The Windows installer of InBand: for the current user, without administrator rights.
 ;
-; iscc /DAppVersion=2.0.0 /DBinary=C:\path\inband.exe /O<output directory> inband.iss
+; iscc /DAppVersion=2.1.0 /DBinary=C:\path\inband.exe /O<output directory> inband.iss
 ; With /DSign, it also needs /Sinband=<sign command>, and the uninstaller is signed too.
 ;
 ; Silent use: InBand-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
@@ -149,17 +149,41 @@ begin
     Result := Pos(';' + Lowercase(ExpandConstant('{app}')) + '\;', ';' + Lowercase(Path) + ';') > 0;
 end;
 
-procedure AddToPath;
+{ Reads the Path of the user. Returns False when it exists, or can exist, and cannot be read. }
+function ReadPath(var Path: String): Boolean;
+var
+  Names: TArrayOfString;
+  I: Integer;
+begin
+  Path := '';
+  Result := RegGetValueNames(HKCU, EnvironmentKey, Names);
+  if not Result then
+    Exit;
+  for I := 0 to GetArrayLength(Names) - 1 do
+    if CompareText(Names[I], 'Path') = 0 then
+    begin
+      Result := RegQueryStringValue(HKCU, EnvironmentKey, 'Path', Path);
+      Exit;
+    end;
+end;
+
+{ Returns False when the Path stays as it is, without the directory of the application. }
+function AddToPath: Boolean;
 var
   Path: String;
 begin
-  if not RegQueryStringValue(HKCU, EnvironmentKey, 'Path', Path) then
-    Path := '';
+  Result := ReadPath(Path);
+  if not Result then
+  begin
+    Log('cannot read the Path of the user: left untouched');
+    Exit;
+  end;
   if PathHasApp(Path) then
     Exit;
   if (Path <> '') and (Path[Length(Path)] <> ';') then
     Path := Path + ';';
-  if not RegWriteExpandStringValue(HKCU, EnvironmentKey, 'Path', Path + ExpandConstant('{app}')) then
+  Result := RegWriteExpandStringValue(HKCU, EnvironmentKey, 'Path', Path + ExpandConstant('{app}'));
+  if not Result then
     Log('cannot change the Path of the user');
 end;
 
@@ -211,11 +235,15 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Report: String;
+  OnPath: Boolean;
 begin
   if CurStep <> ssPostInstall then
     Exit;
-  AddToPath;
+  OnPath := AddToPath;
   InstallFailed := not RunInband('install --binary "' + Binary + '"', Report);
+  if not OnPath then
+    Report := Report + #13#10 + 'Your Path did not change. Add this directory to it: ' +
+      ExpandConstant('{app}') + #13#10;
   ReportPage.RichEditViewer.Text := Report;
   if InstallFailed then
   begin
