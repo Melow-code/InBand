@@ -455,7 +455,10 @@ fn launchd_install_loads_the_agent_and_a_reinstall_reloads_it() {
     let service = setup.service(Manager::Launchd, &runner);
     service.install(&mut report).unwrap();
     assert!(report.failures.is_empty(), "{:?}", report.failures);
-    let plist = setup.dir.join("Library/LaunchAgents/cc.melow.inband.plist");
+    let plist = setup
+        .dir
+        .join("Library/LaunchAgents")
+        .join("cc.melow.inband.plist");
     let text = std::fs::read_to_string(&plist).unwrap();
     assert_eq!(
         text,
