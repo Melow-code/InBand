@@ -17,7 +17,9 @@
 
 | Command                   | Run by                                   |
 | ------------------------- | ---------------------------------------- |
-| `inband daemon [--dir D]` | The systemd user service                 |
+| `inband daemon [--dir D]` | The service of the system               |
+| `inband start [--dir D]`  | The Run key on Windows, or you           |
+| `inband uninstall`        | You. `--purge` also removes the data     |
 | `inband install`          | `install.sh`, or you, to repair a setup  |
 | `inband hook claude`      | The Claude Code hooks                    |
 | `inband hook codex`       | The Codex hooks                          |
@@ -31,8 +33,9 @@
 
 | Option         | Effect                                                            |
 | -------------- | ----------------------------------------------------------------- |
-| (none)         | Tokens, `config.json`, every client found, the systemd service    |
-| `--no-service` | Skips the systemd unit                                            |
+| (none)         | Tokens, `config.json`, every client found, the service            |
+| `--no-service` | Skips the service                                                 |
+| `--binary P`   | Uses the binary at `P` and does not copy it (package managers)    |
 | `--client`     | Machine without a daemon, see [Client machines](#client-machines) |
 
 A client counts as found when its configuration directory or its binary
