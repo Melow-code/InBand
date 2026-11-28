@@ -322,7 +322,7 @@ fn the_codex_config_comes_back_from_the_copy_when_only_the_install_changed_it() 
     let rewritten =
         format!("model = \"o4\"\n\n[mcp_servers.other]\ncommand = \"x\"\n{CODEX_TABLE}");
     home.write(".codex/config.toml", &rewritten);
-    record::installed(&home.data(), &home.path(".codex/config.toml")).unwrap();
+    record::installed(&home.data(), &home.path(".codex").join("config.toml")).unwrap();
     ok(&home.uninstall(false, &runner()));
     assert_eq!(home.read(".codex/config.toml"), CODEX_CONFIG);
     assert!(!home.path(".codex/config.toml.bak").exists());

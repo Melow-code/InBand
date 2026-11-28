@@ -483,7 +483,7 @@ fn remove_binary(
     };
     let dir = binary.parent().unwrap_or(binary);
     let mut paths = vec![dir.join(".inband.new")];
-    if options.manager == Manager::RunKey {
+    if cfg!(windows) || options.manager == Manager::RunKey {
         paths.push(binary.with_extension("old"));
     }
     let present = binary.exists();
