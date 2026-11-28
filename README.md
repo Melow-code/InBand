@@ -18,8 +18,8 @@ than one client. If you use only Claude Code, look first at its built-in
 ![Two terminals. The Claude Code session types /lead demo and the Codex session types $join demo. The lead sends the worker a task: run the tests. Codex runs them and sends back "3 tests, 1 failed: test_discount", and the lead reports it.](docs/demo.gif)
 
 *InBand 2.1.0 with Claude Code 2.1.332 and Codex 0.172.0. A script gives the
-answers of the two models. The mail and the test run are real. The waits are
-shortened.*
+answers of the two models. The mail and the test run are real. The InBand
+tools are approved before the recording, and the waits are shortened.*
 
 [Install](#install) · [First run](#first-run) · [Teams](#teams) ·
 [Limits](#limits) · [Uninstall](#uninstall) · [Reference](docs/reference.md)
