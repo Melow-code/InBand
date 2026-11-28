@@ -303,13 +303,19 @@ jobs:
         run: |
           prerelease=
           case "$TAG" in *-*) prerelease=--prerelease ;; esac
-          case "$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)" in
+          # Only a clear "not found" makes a release: GitHub allows a second draft of one tag.
+          if ! draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>"$RUNNER_TEMP/view"); then
+            cat "$RUNNER_TEMP/view" >&2
+            [ "$(cat "$RUNNER_TEMP/view")" = "release not found" ]
+            draft=none
+          fi
+          case "$draft" in
             false) echo "the release $TAG is already published: make a new version" >&2; exit 1 ;;
             true) gh release upload "$TAG" ./* --clobber ;;
-            # After an error of `view`, `create` refuses a release that exists.
-            *)
+            none)
               gh release create "$TAG" --verify-tag --draft --title "$TAG" --generate-notes $prerelease
               gh release upload "$TAG" ./*
               ;;
+            *) echo "the state of the release $TAG is not clear: $draft" >&2; exit 1 ;;
           esac
           gh release edit "$TAG" --draft=false
