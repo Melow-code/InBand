@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use super::Runner;
+use crate::platform::ProcessInfo;
 
 pub(crate) struct FakeRunner {
     programs: BTreeSet<&'static str>,
@@ -15,8 +16,11 @@ pub(crate) struct FakeRunner {
     replies: RefCell<Vec<(String, bool, String)>>,
     /// Replies that answer one command only, before the others.
     once: RefCell<Vec<(String, String)>>,
+    /// The checks of a port that find it free, before the busy ones.
+    free_port: std::cell::Cell<u32>,
     /// The checks of a port that find a program on it.
     busy_port: std::cell::Cell<u32>,
+    processes: RefCell<Vec<(u32, ProcessInfo)>>,
 }
 
 impl FakeRunner {
@@ -26,7 +30,9 @@ impl FakeRunner {
             calls: RefCell::new(Vec::new()),
             replies: RefCell::new(Vec::new()),
             once: RefCell::new(Vec::new()),
+            free_port: std::cell::Cell::new(0),
             busy_port: std::cell::Cell::new(0),
+            processes: RefCell::new(Vec::new()),
         }
     }
 
@@ -47,6 +53,25 @@ impl FakeRunner {
     /// The next `checks` of a port find a program on it.
     pub(crate) fn busy_port(&self, checks: u32) {
         self.busy_port.set(checks);
+    }
+
+    /// The next `free` checks of a port find nothing, then `checks` find a program on it.
+    pub(crate) fn busy_port_after(&self, free: u32, checks: u32) {
+        self.free_port.set(free);
+        self.busy_port.set(checks);
+    }
+
+    /// A process with this command line and these variables.
+    pub(crate) fn process(&self, id: u32, args: &[&str], env: &[(&str, &str)]) {
+        let owned = |text: &&str| (*text).to_owned();
+        let info = ProcessInfo {
+            args: args.iter().map(owned).collect(),
+            env: env
+                .iter()
+                .map(|(name, value)| (owned(name), owned(value)))
+                .collect(),
+        };
+        self.processes.borrow_mut().push((id, info));
     }
 
     pub(crate) fn calls(&self) -> Vec<String> {
@@ -89,9 +114,20 @@ impl Runner for FakeRunner {
     }
 
     fn port_in_use(&self, _port: u16) -> bool {
+        let free = self.free_port.get();
+        if free > 0 {
+            self.free_port.set(free - 1);
+            return false;
+        }
         let left = self.busy_port.get();
         self.busy_port.set(left.saturating_sub(1));
         left > 0
+    }
+
+    fn process(&self, id: u32) -> Option<ProcessInfo> {
+        let processes = self.processes.borrow();
+        let found = processes.iter().find(|(process, _)| *process == id);
+        found.map(|(_, info)| info.clone())
     }
 }
 

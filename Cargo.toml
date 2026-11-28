@@ -39,5 +39,5 @@ tower = { version = "0.5.3", features = ["util"] }
 [profile.release]
 strip = true
 
-[target."cfg(windows)".dependencies]
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }

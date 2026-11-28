@@ -59,13 +59,27 @@ try {
 }
 "#;
 
-/// Stops the daemons of the installed binary, the previous binary (`.old`) included.
+/// Finds the daemons of the installed binary, the previous binary (`.old`) included.
+const WINDOWS_DAEMONS: &str = r#"$ErrorActionPreference = 'Stop'
+try {
+  $ids = @(Get-CimInstance -ClassName Win32_Process -Filter "Name LIKE 'inband%'" |
+    Where-Object { $bins -contains $_.ExecutablePath -and $_.CommandLine -match '\sdaemon(\s|$)' } |
+    ForEach-Object { $_.ProcessId })
+  'inband:daemons ' + ($ids -join ' ')
+} catch {
+  'inband:failed ' + $_
+  exit 1
+}
+"#;
+
+/// Stops the processes `$ids`, which still must run one of the binaries `$bins`.
 const WINDOWS_STOP: &str = r#"$ErrorActionPreference = 'Stop'
 try {
   $n = 0
-  Get-CimInstance -ClassName Win32_Process -Filter "Name LIKE 'inband%'" |
-    Where-Object { $bins -contains $_.ExecutablePath -and $_.CommandLine -match '\sdaemon(\s|$)' } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force; $n++ }
+  foreach ($id in $ids) {
+    $p = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $id"
+    if ($null -ne $p -and $bins -contains $p.ExecutablePath) { Stop-Process -Id $id -Force; $n++ }
+  }
   'inband:stopped ' + $n
 } catch {
   'inband:failed ' + $_
@@ -123,11 +137,15 @@ try {
 }
 ";
 
-/// Adds `$dir` to the `Path` of the user (`$add` true), or removes it. The other entries stay as
-/// they are, `%VARIABLES%` included. Programs that start after it see the change.
+/// Adds `$dir` to the `Path` of the user (`$add` true), or removes it. `$root` is the registry key
+/// of the user variables. Programs that start after it see the change.
+///
+/// The rest of the value keeps each byte, `%VARIABLES%` and empty entries included: `;dir` goes
+/// behind the value, or `dir` alone makes a value that did not exist, so the removal gives the
+/// value of before back. `packaging/windows/inband.iss` has the same rules.
 const WINDOWS_PATH: &str = r"$ErrorActionPreference = 'Stop'
 try {
-  $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+  $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($root)
   $exists = $key.GetValueNames() -contains 'Path'
   $old = ''
   $kind = 'ExpandString'
@@ -137,18 +155,22 @@ try {
   }
   $parts = @($old -split ';')
   $entry = $dir.TrimEnd('\')
-  $found = @($parts | Where-Object { $_.TrimEnd('\') -eq $entry }).Count -gt 0
+  # The last one: the installer adds behind.
+  $at = -1
+  for ($i = 0; $i -lt $parts.Count; $i++) { if ($parts[$i].TrimEnd('\') -eq $entry) { $at = $i } }
   if ($add) {
-    if ($found) { 'inband:present'; exit 0 }
-    $new = $old.TrimEnd(';')
-    if ($new -eq '') { $new = $dir } else { $new = $new + ';' + $dir }
+    if ($at -ge 0) { 'inband:present'; exit 0 }
+    if ($exists) { $new = $old + ';' + $dir } else { $new = $dir }
     $key.SetValue('Path', $new, $kind)
     $state = 'added'
   } else {
-    if (-not $found) { 'inband:absent'; exit 0 }
-    $kept = @($parts | Where-Object { $_.TrimEnd('\') -ne $entry })
-    $new = $kept -join ';'
-    if ($new.Trim(';') -eq '') { $key.DeleteValue('Path') } else { $key.SetValue('Path', $new, $kind) }
+    if ($at -lt 0) { 'inband:absent'; exit 0 }
+    if ($parts.Count -eq 1) {
+      $key.DeleteValue('Path')
+    } else {
+      $kept = @(for ($i = 0; $i -lt $parts.Count; $i++) { if ($i -ne $at) { $parts[$i] } })
+      $key.SetValue('Path', ($kept -join ';'), $kind)
+    }
     $state = 'removed'
   }
   # Each change of a user variable through .NET tells the programs that the environment changed.
@@ -160,6 +182,9 @@ try {
   exit 1
 }
 ";
+
+/// The registry key of the variables of the user.
+const ENVIRONMENT_KEY: &str = "Environment";
 
 /// The checks, 100 ms apart, that a daemon stopped. A daemon gives its open requests
 /// [`crate::daemon::SHUTDOWN_GRACE`], so the checks last longer.
@@ -192,6 +217,16 @@ pub const MANAGER: Manager = if cfg!(windows) {
 } else {
     Manager::Systemd
 };
+
+/// The daemons that a command stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Daemons {
+    /// The daemons of this data directory.
+    OwnData,
+    /// The daemons of the installed binary: the uninstall removes it. On Linux and macOS, not one
+    /// with another `--dir`.
+    Binary,
+}
 
 /// The places of the service, for one user.
 pub struct Service<'a> {
@@ -234,12 +269,12 @@ impl Service<'_> {
         match self.manager {
             Manager::Systemd => {
                 self.uninstall_systemd(report)?;
-                self.stop_unix(report);
+                self.stop_unix(Daemons::Binary, report);
                 Ok(())
             }
             Manager::Launchd => {
                 self.uninstall_launchd(report)?;
-                self.stop_unix(report);
+                self.stop_unix(Daemons::Binary, report);
                 Ok(())
             }
             Manager::RunKey => {
@@ -249,14 +284,11 @@ impl Service<'_> {
         }
     }
 
-    /// Stops the daemon that the user started, then checks that the port is free: the service
-    /// cannot listen on it while another program does, and that program would answer as if the
-    /// daemon had restarted. Returns `false`, with a failure in the report, when it is not free.
-    /// `again` is the command that starts the service later.
-    fn make_room(&self, again: &str, report: &mut Report) -> bool {
-        if self.manager != Manager::RunKey {
-            self.stop_unix(report);
-        }
+    /// Checks that the port is free: the service cannot listen on it while another program does,
+    /// and that program would answer as if the daemon had restarted. Returns `false`, with a
+    /// failure in the report, when it is not free. `again` is the command that starts the service
+    /// later.
+    fn port_is_free(&self, again: &str, report: &mut Report) -> bool {
         let port = configured_port(self.data);
         for attempt in 1..=PORT_TRIES {
             if !self.runner.port_in_use(port) {
@@ -274,12 +306,79 @@ impl Service<'_> {
         false
     }
 
+    /// The data directory of a daemon, or `None` when it is not known.
+    fn data_of(&self, id: u32) -> Option<PathBuf> {
+        let info = self.runner.process(id)?;
+        let mut args = info.args.iter().skip(1);
+        let mut given = None;
+        while let Some(arg) = args.next() {
+            if arg == "--dir" {
+                given = args.next().map(PathBuf::from);
+            } else if let Some(dir) = arg.strip_prefix("--dir=") {
+                given = Some(PathBuf::from(dir));
+            }
+        }
+        given
+            .or_else(|| crate::daemon::default_directory(&info.env))
+            // Another one depends on the directory in which the daemon started.
+            .filter(|dir| dir.is_absolute())
+    }
+
+    /// Returns `true` when the daemon `id` is the one of this data directory.
+    fn is_own(&self, id: u32) -> bool {
+        self.data_of(id)
+            .is_some_and(|dir| same_dir(&dir, self.data))
+    }
+
+    /// Returns `true`, with a failure in the report, when the daemon that the service manager runs
+    /// is the one of another data directory. The user has one service: this install must not stop
+    /// that daemon.
+    fn serves_other_data(&self, id: Option<u32>, report: &mut Report) -> bool {
+        let Some(other) = id.and_then(|id| self.data_of(id)) else {
+            return false;
+        };
+        if same_dir(&other, self.data) {
+            return false;
+        }
+        report.fail(format!(
+            "the service runs the daemon of another data directory ({}), left untouched: the \
+             service is NOT installed for {}. Start this daemon yourself: {} start --dir {}",
+            other.display(),
+            self.data.display(),
+            self.binary.display(),
+            self.data.display()
+        ));
+        true
+    }
+
+    /// Starts the daemon again, after the service did not start: a daemon that ran before the
+    /// install must not stay stopped.
+    fn start_again(&self, report: &mut Report) {
+        let port = configured_port(self.data);
+        let data = self.data.display().to_string();
+        if self.runner.spawn(self.binary, &["start", "--dir", &data]) {
+            for _ in 0..START_TRIES {
+                if self.runner.port_in_use(port) {
+                    report.say("the daemon that was stopped runs again, without the service");
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        report.todo.push(format!(
+            "The daemon is stopped. Start it: {} start --dir {data}",
+            self.binary.display()
+        ));
+    }
+
     /// Tells that the daemon that runs is not the new one, when the installer does not start it.
     /// Returns `false` when no daemon runs.
     pub(crate) fn say_not_restarted(&self, report: &mut Report) -> bool {
         let port = configured_port(self.data);
         let running = self.runner.port_in_use(port);
         if running {
+            // It is not the new daemon: an answer of it says nothing.
+            report.port_taken = true;
             report.todo.push(format!(
                 "A daemon already listens on 127.0.0.1:{port}. It did NOT restart: stop it, then \
                  start it again ({} daemon)",
@@ -315,25 +414,25 @@ impl Service<'_> {
     }
 
     /// Stops a daemon that the service manager does not own, or could not stop: one that
-    /// `inband start` or the user started.
-    fn stop_unix(&self, report: &mut Report) {
+    /// `inband start` or the user started. Returns whether it stopped one.
+    fn stop_unix(&self, which: Daemons, report: &mut Report) -> bool {
         let (Some(ps), Some(sh)) = (self.runner.find("ps"), self.runner.find("sh")) else {
-            return;
+            return false;
         };
         let daemons = || {
             let (_, output) = self.runner.run(&ps, &["xww", "-o", "pid=,args="]);
-            self.daemon_ids(&output)
+            self.daemon_ids(&output, which)
         };
         let found = daemons();
         if found.is_empty() {
-            return;
+            return false;
         }
         self.runner
             .run(&sh, &["-c", &format!("kill -TERM {}", found.join(" "))]);
         for _ in 0..STOP_TRIES {
             if daemons().is_empty() {
                 report.say(format!("daemon stopped (process {})", found.join(", ")));
-                return;
+                return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
@@ -341,11 +440,12 @@ impl Service<'_> {
             "the daemon (process {}) does not stop",
             found.join(", ")
         ));
+        false
     }
 
-    /// The ids of the daemons in the output of `ps`: they run the installed binary, on this data
-    /// directory. A daemon with another `--dir` is not of this install.
-    fn daemon_ids(&self, output: &str) -> Vec<String> {
+    /// The ids of the daemons in the output of `ps`: they run the installed binary. `ps` shows no
+    /// environment, so the data directory of a daemon without `--dir` comes from its process.
+    fn daemon_ids(&self, output: &str, which: Daemons) -> Vec<String> {
         let mut programs = vec![self.binary.display().to_string()];
         if self.runner.find(NAME).as_deref() == Some(self.binary) {
             programs.push(NAME.to_owned());
@@ -359,12 +459,20 @@ impl Service<'_> {
                     let rest = command.trim().strip_prefix(program.as_str())?;
                     rest.strip_prefix(" daemon")
                 })?;
-                let ours = arguments.is_empty()
-                    || [" --dir ", " --dir="]
-                        .iter()
-                        .any(|flag| arguments.strip_prefix(flag) == Some(data.as_str()));
-                let number = id.bytes().all(|b| b.is_ascii_digit());
-                (ours && number).then(|| id.to_owned())
+                let number = id.parse().ok()?;
+                let ours = match which {
+                    Daemons::OwnData => {
+                        (arguments.is_empty() || arguments.starts_with(" --dir"))
+                            && self.is_own(number)
+                    }
+                    Daemons::Binary => {
+                        arguments.is_empty()
+                            || [" --dir ", " --dir="]
+                                .iter()
+                                .any(|flag| arguments.strip_prefix(flag) == Some(data.as_str()))
+                    }
+                };
+                ours.then(|| id.to_owned())
             })
             .collect()
     }
@@ -388,6 +496,15 @@ impl Service<'_> {
         if Self::is_foreign(&path, before.as_deref(), report) {
             return Ok(());
         }
+        let (_, main) = self.runner.run(
+            &systemctl,
+            &["--user", "show", "--property=MainPID", "--value", NAME],
+        );
+        // 0: it does not run.
+        let main = main.trim().parse().ok().filter(|id| *id != 0);
+        if self.serves_other_data(main, report) {
+            return Ok(());
+        }
         let units = path.parent().unwrap_or(self.config_home);
         create_dir(units)?;
         // The service of an earlier name uses the same port.
@@ -401,7 +518,17 @@ impl Service<'_> {
             })?;
             report.say("stopped and removed the old agent-bridge service");
         }
-        let unit = SERVICE_UNIT.replace("@BIN@", &platform::shell_quote(self.binary));
+        let default = platform::data_dir(platform::SYSTEM, self.home, self.env);
+        let dir = if same_dir(&default, self.data) {
+            String::new()
+        } else {
+            // systemd replaces `%` and `$` in quotes too.
+            let data = platform::shell_quote(self.data);
+            format!(" --dir {}", data.replace('%', "%%").replace('$', "$$"))
+        };
+        let unit = SERVICE_UNIT
+            .replace("@DIR@", &dir)
+            .replace("@BIN@", &platform::shell_quote(self.binary));
         write_file(&path, &unit, Some(Access::Readable))?;
         for args in [
             &["--user", "daemon-reload"][..],
@@ -412,10 +539,13 @@ impl Service<'_> {
                 return Ok(());
             }
         }
-        if self.make_room("systemctl --user restart inband", report)
-            && self.systemctl(&systemctl, &["--user", "restart", NAME], report)
-        {
-            report.say("service inband enabled and restarted");
+        let stopped = self.stop_unix(Daemons::OwnData, report);
+        if self.port_is_free("systemctl --user restart inband", report) {
+            if self.systemctl(&systemctl, &["--user", "restart", NAME], report) {
+                report.say("service inband enabled and restarted");
+            } else if stopped {
+                self.start_again(report);
+            }
         }
         self.enable_linger(before.is_none(), report)
     }
@@ -580,6 +710,17 @@ impl Service<'_> {
         if Self::is_foreign(&path, read_optional(&path)?.as_deref(), report) {
             return Ok(());
         }
+        let domain = self.launchd_domain();
+        let (loaded, printed) = domain.as_ref().map_or_else(
+            |_| (false, String::new()),
+            |domain| {
+                let target = format!("{domain}/{LAUNCHD_LABEL}");
+                self.runner.run(&launchctl, &["print", &target])
+            },
+        );
+        if loaded && self.serves_other_data(launchd_pid(&printed), report) {
+            return Ok(());
+        }
         create_dir(path.parent().unwrap_or(self.home))?;
         let log = self.log();
         write_file(
@@ -587,20 +728,21 @@ impl Service<'_> {
             &launchd_plist(self.binary, self.data, &log),
             Some(Access::Readable),
         )?;
-        let domain = match self.launchd_domain() {
+        let domain = match domain {
             Ok(domain) => domain,
             Err(error) => {
                 report.fail(format!("cannot find your launchd domain: {error}"));
                 return Ok(());
             }
         };
-        let target = format!("{domain}/{LAUNCHD_LABEL}");
         let plist = path.display().to_string();
         // A loaded agent keeps its old plist and binary: it goes out, then comes back.
-        if self.runner.run(&launchctl, &["print", &target]).0 {
+        if loaded {
+            let target = format!("{domain}/{LAUNCHD_LABEL}");
             self.runner.run(&launchctl, &["bootout", &target]);
         }
-        if !self.make_room(&format!("launchctl bootstrap {domain} {plist}"), report) {
+        let stopped = self.stop_unix(Daemons::OwnData, report);
+        if !self.port_is_free(&format!("launchctl bootstrap {domain} {plist}"), report) {
             return Ok(());
         }
         let mut failure = String::new();
@@ -622,6 +764,9 @@ impl Service<'_> {
             "launchctl bootstrap {domain} {plist} failed: {failure}. Without a desktop session \
              (SSH only), the agent starts at your next login"
         ));
+        if stopped || loaded {
+            self.start_again(report);
+        }
         Ok(())
     }
 
@@ -703,23 +848,28 @@ impl Service<'_> {
         self.runner.spawn(&powershell, &args)
     }
 
-    /// Stops the running daemons. Returns `false` after a failure, which is in the report.
-    fn stop_windows(&self, report: &mut Report) -> bool {
+    /// Stops the running daemons, and returns how many, or the failure.
+    fn stop_windows(&self, which: Daemons, report: &mut Report) -> Result<usize, String> {
         let bins = files_and_own_id(&with_long_names(&[
             self.binary.to_owned(),
             self.old_binary(),
         ]));
-        match self.powershell(&[], &format!("{bins}{WINDOWS_STOP}")) {
-            Ok(mark) if mark == "stopped 0" => true,
-            Ok(mark) => {
-                report.say(format!("daemon {mark}"));
-                true
-            }
-            Err(error) => {
-                report.fail(format!("cannot stop the daemon: {error}"));
-                false
-            }
+        let mark = self.powershell(&[], &format!("{bins}{WINDOWS_DAEMONS}"))?;
+        let ids: Vec<u32> = mark
+            .strip_prefix("daemons")
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|id| id.parse().ok())
+            .filter(|id| which == Daemons::Binary || self.is_own(*id))
+            .collect();
+        if ids.is_empty() {
+            return Ok(0);
         }
+        let list: Vec<String> = ids.iter().map(u32::to_string).collect();
+        let script = format!("{bins}$ids = @({})\n{WINDOWS_STOP}", list.join(", "));
+        let mark = self.powershell(&[], &script)?;
+        report.say(format!("daemon {mark}"));
+        Ok(ids.len())
     }
 
     /// The command that the `Run` key runs at logon: the installed binary, which starts the daemon
@@ -756,9 +906,14 @@ impl Service<'_> {
             }
             Err(error) => report.fail(format!("cannot set the Run key: {error}")),
         }
-        if !self.stop_windows(report)
-            || !self.make_room(&format!("\"{}\" start", self.binary.display()), report)
-        {
+        let stopped = match self.stop_windows(Daemons::OwnData, report) {
+            Ok(stopped) => stopped,
+            Err(error) => {
+                report.fail(format!("cannot stop the daemon: {error}"));
+                return;
+            }
+        };
+        if !self.port_is_free(&format!("\"{}\" start", self.binary.display()), report) {
             return;
         }
         let (bin, log, data) = (
@@ -769,7 +924,12 @@ impl Service<'_> {
         let variables = [("bin", bin.as_str()), ("log", &log), ("data", &data)];
         match self.powershell(&variables, WINDOWS_START) {
             Ok(mark) => report.say(format!("daemon {mark}, its log is {log}")),
-            Err(error) => report.fail(format!("cannot start the daemon: {error}")),
+            Err(error) => {
+                report.fail(format!("cannot start the daemon: {error}"));
+                if stopped > 0 {
+                    self.start_again(report);
+                }
+            }
         }
     }
 
@@ -782,7 +942,9 @@ impl Service<'_> {
             Ok(_) => report.say("no logon start to remove"),
             Err(error) => report.fail(format!("cannot remove the Run key: {error}")),
         }
-        self.stop_windows(report);
+        if let Err(error) = self.stop_windows(Daemons::Binary, report) {
+            report.fail(format!("cannot stop the daemon: {error}"));
+        }
     }
 
     /// Adds the directory of the binary to the `Path` of the user, on Windows. On Linux and macOS
@@ -806,7 +968,7 @@ impl Service<'_> {
             return;
         }
         let dir = dir.display().to_string();
-        match self.powershell(&[("dir", &dir), ("add", "$true")], WINDOWS_PATH) {
+        match self.change_path(&dir, "$true", ENVIRONMENT_KEY) {
             Ok(mark) if mark == "added" => {
                 // Only an entry that the installer added goes at the uninstall.
                 let recorded = read_state(self.data).and_then(|mut state| {
@@ -826,6 +988,11 @@ impl Service<'_> {
         }
     }
 
+    /// Runs [`WINDOWS_PATH`] on the registry key `root`.
+    fn change_path(&self, dir: &str, add: &str, root: &str) -> Result<String, String> {
+        self.powershell(&[("dir", dir), ("add", add), ("root", root)], WINDOWS_PATH)
+    }
+
     /// Removes the directory that the installer added to the `Path` of the user, on Windows.
     ///
     /// # Errors
@@ -839,7 +1006,7 @@ impl Service<'_> {
         if self.manager != Manager::RunKey {
             return Ok(());
         }
-        match self.powershell(&[("dir", &dir), ("add", "$false")], WINDOWS_PATH) {
+        match self.change_path(&dir, "$false", ENVIRONMENT_KEY) {
             Ok(mark) => {
                 if mark == "removed" {
                     report.say(format!("{dir} removed from your Path"));
@@ -853,6 +1020,23 @@ impl Service<'_> {
         }
         Ok(())
     }
+}
+
+/// Returns `true` for two names of one directory.
+fn same_dir(one: &Path, other: &Path) -> bool {
+    one == other
+        || matches!(
+            (std::fs::canonicalize(one), std::fs::canonicalize(other)),
+            (Ok(one), Ok(other)) if one == other
+        )
+}
+
+/// The process of a loaded agent in the output of `launchctl print`.
+fn launchd_pid(output: &str) -> Option<u32> {
+    output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("pid = "))
+        .and_then(|id| id.trim().parse().ok())
 }
 
 /// These files, and the long form of each path that has another one: a process can run

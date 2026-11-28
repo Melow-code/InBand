@@ -276,6 +276,7 @@ fn a_v1_install_is_migrated_and_the_files_of_the_user_are_kept() {
     // The user can have changed them: nothing of v1 is lost.
     for copy in [
         ".claude/hooks/inband-name.sh.bak",
+        ".claude/commands/lead.md.bak",
         ".codex/prompts/lead.md.bak",
         ".codex/skills/lead/SKILL.md.bak",
         ".config/opencode/commands/lead.md.bak",
@@ -846,6 +847,33 @@ fn a_bak_file_of_the_user_is_not_overwritten() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The user can have changed a v1 command: its text goes to a copy.
+#[test]
+fn a_v1_lead_command_that_the_user_changed_is_kept_as_a_copy() {
+    let home = home("v1-lead");
+    v1_install(&home);
+    let lead = home.join(".claude/commands/lead.md");
+    let mine = format!(
+        "{}\n\nAnd my own rule.\n",
+        std::fs::read_to_string(&lead).unwrap()
+    );
+    write(&lead, &mine);
+    let runner = FakeRunner::new(&["claude"]);
+    let report = install(&options(&home, false), &runner).unwrap();
+    assert_eq!(report.failures, [] as [String; 0]);
+    let copy = home.join(".claude/commands/lead.md.bak");
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), mine);
+    assert!(
+        std::fs::read_to_string(&lead)
+            .unwrap()
+            .contains("InBand hook already applied it")
+    );
+    // Another install has nothing more to keep.
+    install(&options(&home, false), &runner).unwrap();
+    assert!(!home.join(".claude/commands/lead.md.inband.bak").exists());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// A command of the user that quotes the name of the v1 tool is not a v1 command.
 #[test]
 fn a_lead_command_of_the_user_that_quotes_the_v1_tool_stays() {
@@ -950,6 +978,26 @@ fn a_link_stays_a_link_and_its_file_changes() {
     // A loop is an error, not an endless search.
     symlink("loop", home.join("loop")).unwrap();
     assert!(write_file(&home.join("loop"), "x", None).is_err());
+
+    // An error names the file itself: here, its temporary file cannot be made.
+    let real = std::fs::canonicalize(&dotfiles).unwrap().join("x.json");
+    std::fs::write(&real, "x").unwrap();
+    std::fs::create_dir(dotfiles.join("x.inband-tmp")).unwrap();
+    std::fs::create_dir(home.join("links")).unwrap();
+    symlink(
+        Path::new("..")
+            .join(dotfiles.file_name().unwrap())
+            .join("x.json"),
+        home.join("links/x.json"),
+    )
+    .unwrap();
+    let error = write_file(&home.join("links/x.json"), "y", None).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with(&format!("{}: ", real.display())),
+        "{error}"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -1013,5 +1061,12 @@ fn without_a_service_a_running_daemon_is_not_restarted_and_the_user_knows() {
     assert!(!said(&install(&no_service, &runner).unwrap()));
     runner.busy_port(1);
     assert!(said(&install(&no_service, &runner).unwrap()));
+
+    // No service manager: the old daemon answers, and that is not a failure of the install.
+    runner.busy_port(1);
+    let report = install(&options(&home, false), &runner).unwrap();
+    assert!(said(&report));
+    assert!(report.port_taken, "no health check");
+    assert_eq!(report.failures, [] as [String; 0]);
     let _ = std::fs::remove_dir_all(&home);
 }

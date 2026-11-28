@@ -145,6 +145,7 @@ fn runner() -> FakeRunner {
     runner.reply("$add = $false", true, "inband:removed\r\n");
     runner.reply("$value = ''", true, "inband:removed\r\n");
     runner.reply("Run')", true, "inband:set\r\n");
+    runner.reply("Win32_Process -Filter \"Name", true, "inband:daemons 7\r\n");
     runner.reply("Win32_Process -Filter", true, "inband:stopped 1\r\n");
     runner.reply("MethodName Create", true, "inband:started 7\r\n");
     runner

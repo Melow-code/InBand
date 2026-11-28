@@ -14,6 +14,11 @@ mod imp;
 // Only Windows uses it; the tests run on each system.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod acl;
+#[cfg(not(target_os = "linux"))]
+mod process;
+#[cfg(target_os = "linux")]
+#[path = "process_linux.rs"]
+mod process;
 
 pub use imp::{
     copy_access, create_new, create_private_dir, create_private_file, detach, find_executable,
@@ -38,6 +43,32 @@ pub fn process_env() -> EnvMap {
     let mut env: EnvMap = std::env::vars().collect();
     imp::complete_env(&mut env);
     env
+}
+
+/// The command line and the environment of a process.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessInfo {
+    /// The program first.
+    pub args: Vec<String>,
+    pub env: EnvMap,
+}
+
+/// Returns the command line and the environment of a process of this user, or `None` when the
+/// system does not give them, for example when the process ended.
+#[must_use]
+pub fn process_info(id: u32) -> Option<ProcessInfo> {
+    let (args, variables) = process::read(id)?;
+    let mut env: EnvMap = variables
+        .iter()
+        .filter_map(|variable| variable.split_once('='))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    // An empty environment is one that the system did not let this user read.
+    if args.is_empty() || env.is_empty() {
+        return None;
+    }
+    imp::complete_env(&mut env);
+    Some(ProcessInfo { args, env })
 }
 
 /// The install layouts: where the binary and the data go.
@@ -81,6 +112,53 @@ pub fn bin_dir(system: System, home: &Path, env: &EnvMap) -> PathBuf {
     match system {
         System::Unix => home.join(".local").join("bin"),
         System::Windows => local_app_data(home, env).join("Programs").join("inband"),
+    }
+}
+
+#[cfg(test)]
+mod process_tests {
+    use super::*;
+
+    /// The child of the test below: it waits until its input closes.
+    #[test]
+    #[ignore = "a child process of another test"]
+    fn wait_for_the_end_of_the_input() {
+        let _ = std::io::read_to_string(std::io::stdin());
+    }
+
+    #[test]
+    fn the_command_line_and_the_environment_of_a_process_are_read() {
+        // Not a program of the system: macOS hides the environment of those.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["wait_for_the_end_of_the_input", "--ignored"])
+            .env("INBAND_HOME", "/an other/é=1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // Linux gives the environment of this process until the child runs its program.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let info = loop {
+            let info = process_info(child.id());
+            if info
+                .as_ref()
+                .is_some_and(|info| info.env.contains_key("INBAND_HOME"))
+                || std::time::Instant::now() > deadline
+            {
+                break info;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        let info = info.unwrap();
+        assert_eq!(info.env["INBAND_HOME"], "/an other/é=1");
+        assert_eq!(
+            info.args[1..],
+            ["wait_for_the_end_of_the_input", "--ignored"]
+        );
+        assert!(info.env.contains_key("PATH"));
+        assert_eq!(process_info(child.id()), None, "it ended");
     }
 }
 

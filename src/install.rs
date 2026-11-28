@@ -98,6 +98,8 @@ pub trait Runner {
     fn spawn(&self, program: &Path, args: &[&str]) -> bool;
     /// Returns `true` when a program accepts connections on this port of the loopback address.
     fn port_in_use(&self, port: u16) -> bool;
+    /// The command line and the environment of a process of this user.
+    fn process(&self, id: u32) -> Option<platform::ProcessInfo>;
 }
 
 /// The real programs of this machine.
@@ -139,6 +141,10 @@ impl Runner for SystemRunner {
 
     fn port_in_use(&self, port: u16) -> bool {
         crate::service::port_in_use(port)
+    }
+
+    fn process(&self, id: u32) -> Option<platform::ProcessInfo> {
+        platform::process_info(id)
     }
 }
 
@@ -384,12 +390,21 @@ pub(crate) fn write_file(
     text: &str,
     access: Option<Access>,
 ) -> Result<(), InstallError> {
-    let path = &link_target(path).map_err(io_error(path))?;
+    let link = path;
+    let path = &link_target(link).map_err(io_error(link))?;
+    // The errors name the file that does not change, not the temporary one, and not the way of a
+    // link to it (`~/.claude/../dotfiles/x`).
+    let real = if link.is_symlink() {
+        std::fs::canonicalize(path).ok()
+    } else {
+        None
+    };
+    let shown = real.as_deref().unwrap_or(path);
     let temporary = path.with_extension("inband-tmp");
     // A temporary file of a run that stopped can have other permissions.
     match std::fs::remove_file(&temporary) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(io_error(&temporary)(error));
+            return Err(io_error(shown)(error));
         }
         _ => {}
     }
@@ -401,8 +416,8 @@ pub(crate) fn write_file(
             Some(access) => platform::set_access(&temporary, access),
             None => platform::copy_access(path, &temporary),
         })
-        .map_err(io_error(&temporary))
-        .and_then(|()| std::fs::rename(&temporary, path).map_err(io_error(path)));
+        .and_then(|()| std::fs::rename(&temporary, path))
+        .map_err(io_error(shown));
     if written.is_err() {
         // The first error is the useful one.
         let _ = std::fs::remove_file(&temporary);
@@ -890,6 +905,9 @@ fn write_owned(path: &Path, text: &str, report: &mut Report) -> Result<bool, Ins
                 path.display()
             ));
             return Ok(false);
+        }
+        if v1 {
+            set_aside(path, report)?;
         }
     }
     if let Some(parent) = path.parent() {

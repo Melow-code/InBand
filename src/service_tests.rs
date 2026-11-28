@@ -175,6 +175,8 @@ fn a_daemon_that_the_user_started_stops_before_the_service_starts() {
             setup.data.display()
         );
         runner.reply_once("ps xww", &daemon);
+        let data = setup.data.display().to_string();
+        runner.process(4242, &["inband", "daemon", "--dir", &data], &[]);
         let mut report = Report::default();
         setup
             .service(manager, &runner)
@@ -205,7 +207,7 @@ fn a_port_that_another_program_holds_is_a_clear_failure() {
         let runner = FakeRunner::new(&["systemctl", "launchctl", "id", "powershell"]);
         runner.reply("id -u", true, "501\n");
         runner.reply("Run')", true, "inband:set\r\n");
-        runner.reply("Win32_Process -Filter", true, "inband:stopped 0\r\n");
+        runner.reply("Win32_Process -Filter", true, "inband:daemons \r\n");
         runner.busy_port(PORT_TRIES);
         let mut report = Report::default();
         setup
@@ -286,7 +288,7 @@ fn a_run_value_of_another_program_stays() {
     let setup = Setup::new("run-foreign");
     let runner = FakeRunner::new(&["powershell"]);
     runner.reply("Run')", true, "inband:kept\r\n");
-    runner.reply("Win32_Process -Filter", true, "inband:stopped 0\r\n");
+    runner.reply("Win32_Process -Filter", true, "inband:daemons \r\n");
     runner.reply("MethodName Create", true, "inband:started 1\r\n");
     let mut report = Report::default();
     setup
@@ -370,8 +372,17 @@ fn windows_install_sets_the_logon_start_and_starts_the_daemon_through_wmi() {
     let setup = Setup::new("windows");
     let runner = FakeRunner::new(&["powershell"]);
     runner.reply("Run')", true, "inband:set\r\n");
+    runner.reply(
+        "Win32_Process -Filter \"Name",
+        true,
+        "inband:daemons 7 8\r\n",
+    );
     runner.reply("Win32_Process -Filter", true, "inband:stopped 1\r\n");
     runner.reply("MethodName Create", true, "inband:started 4242\r\n");
+    let data = setup.data.display().to_string();
+    let other = setup.dir.display().to_string();
+    runner.process(7, &["inband.exe", "daemon"], &[("INBAND_HOME", &data)]);
+    runner.process(8, &["inband.exe", "daemon"], &[("INBAND_HOME", &other)]);
     let mut report = Report::default();
     setup
         .service(Manager::RunKey, &runner)
@@ -383,7 +394,7 @@ fn windows_install_sets_the_logon_start_and_starts_the_daemon_through_wmi() {
     assert!(text.contains("daemon stopped 1"), "{text}");
 
     let calls = runner.calls();
-    assert_eq!(calls.len(), 3, "{calls:#?}");
+    assert_eq!(calls.len(), 4, "{calls:#?}");
     let run_key = &calls[0];
     assert!(run_key.contains("$name = 'inband'"), "{run_key}");
     // The value of the Run key runs the installed binary, which starts the daemon.
@@ -404,7 +415,9 @@ fn windows_install_sets_the_logon_start_and_starts_the_daemon_through_wmi() {
         "'{}'",
         setup.binary.with_extension("old").display()
     )));
-    assert!(calls[2].contains(&format!(
+    // The daemon 8 is one of another data directory.
+    assert!(calls[2].contains("$ids = @(7)\n"), "{}", calls[2]);
+    assert!(calls[3].contains(&format!(
         "$log = '{}'",
         setup.data.join("daemon.log").display()
     )));
@@ -542,7 +555,7 @@ fn a_failed_windows_step_is_a_failure() {
     let setup = Setup::new("windows-fail");
     let runner = FakeRunner::new(&["powershell"]);
     runner.reply("Run')", true, "inband:set\r\n");
-    runner.reply("Win32_Process -Filter", true, "inband:stopped 0\r\n");
+    runner.reply("Win32_Process -Filter", true, "inband:daemons \r\n");
     runner.reply("MethodName Create", false, "inband:failed WMI error 2\r\n");
     let mut report = Report::default();
     setup
@@ -573,6 +586,11 @@ fn windows_uninstall_removes_the_logon_start_and_stops_the_daemon() {
     let setup = Setup::new("windows-uninstall");
     let runner = FakeRunner::new(&["powershell"]);
     runner.reply("Run')", true, "inband:removed\r\n");
+    runner.reply(
+        "Win32_Process -Filter \"Name",
+        true,
+        "inband:daemons 7 8\r\n",
+    );
     runner.reply("Win32_Process -Filter", true, "inband:stopped 1\r\n");
     let mut report = Report::default();
     setup
@@ -583,6 +601,242 @@ fn windows_uninstall_removes_the_logon_start_and_stops_the_daemon() {
     let calls = runner.calls();
     assert!(calls[0].contains("$value = ''"), "{}", calls[0]);
     assert!(report.lines.join("\n").contains("logon start removed"));
+    // The binary goes, so all its daemons stop.
+    assert!(calls[2].contains("$ids = @(7, 8)\n"), "{}", calls[2]);
+}
+
+/// The path of a daemon of a fake `ps`, then its process.
+fn add_daemon(runner: &FakeRunner, setup: &Setup, id: u32, env: &[(&str, &str)]) -> String {
+    let binary = setup.binary.display().to_string();
+    runner.process(id, &[&binary, "daemon"], env);
+    format!(" {id} {binary} daemon\n")
+}
+
+/// `ps` shows no environment: two daemons of one binary look the same there.
+#[test]
+fn an_install_does_not_stop_the_daemon_of_another_data_directory() {
+    for manager in [Manager::Systemd, Manager::Launchd] {
+        let setup = Setup::new(&format!("other-data-{manager:?}"));
+        let runner = FakeRunner::new(&["systemctl", "launchctl", "id", "ps", "sh"]);
+        runner.reply("id -u", true, "501\n");
+        let data = setup.data.display().to_string();
+        let other = setup.dir.join("other").display().to_string();
+        let home = setup.dir.display().to_string();
+        let mut list = add_daemon(&runner, &setup, 11, &[("INBAND_HOME", &other)]);
+        // Its default data directory.
+        list += &add_daemon(&runner, &setup, 12, &[("HOME", &home)]);
+        // A relative directory, and no known process: not known, so left alone.
+        list += &add_daemon(&runner, &setup, 13, &[("INBAND_HOME", "data")]);
+        list.extend([" 14 ", &setup.binary.display().to_string(), " daemon\n"]);
+        runner.reply_once("ps xww", &list);
+        let mut report = Report::default();
+        let service = setup.service(manager, &runner);
+        service.install(&mut report).unwrap();
+        assert_eq!(report.failures, [] as [String; 0]);
+        let calls = runner.calls();
+        assert!(
+            !calls.iter().any(|call| call.contains("kill")),
+            "{calls:#?}"
+        );
+
+        list += &add_daemon(&runner, &setup, 15, &[("INBAND_HOME", &data)]);
+        runner.reply_once("ps xww", &list);
+        let mut report = Report::default();
+        service.install(&mut report).unwrap();
+        let calls = runner.calls();
+        assert!(
+            calls.iter().any(|call| call.ends_with("kill -TERM 15")),
+            "{calls:#?}"
+        );
+    }
+}
+
+/// The user has one service. An install for another data directory must not stop its daemon.
+#[test]
+fn a_service_of_another_data_directory_is_left_alone() {
+    for manager in [Manager::Systemd, Manager::Launchd] {
+        let setup = Setup::new(&format!("other-service-{manager:?}"));
+        let runner = FakeRunner::new(&["systemctl", "launchctl", "id"]);
+        runner.reply("id -u", true, "501\n");
+        runner.reply("MainPID", true, "4242\n");
+        runner.reply(
+            "launchctl print",
+            true,
+            "{\n\tstate = running\n\tpid = 4242\n}\n",
+        );
+        let other = setup.dir.join("other").display().to_string();
+        add_daemon(&runner, &setup, 4242, &[("INBAND_HOME", &other)]);
+        let mut report = Report::default();
+        let service = setup.service(manager, &runner);
+        service.install(&mut report).unwrap();
+        assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+        assert!(
+            report.failures[0].contains(&other) && report.failures[0].contains("start --dir"),
+            "{:?}",
+            report.failures
+        );
+        assert!(!service.unit().exists() && !service.plist().exists());
+        for change in ["stop", "restart", "bootout", "bootstrap", "daemon-reload"] {
+            let calls = runner.calls();
+            assert!(
+                !calls.iter().any(|call| call.contains(change)),
+                "{calls:#?}"
+            );
+        }
+
+        // The daemon of this data directory restarts.
+        let runner = FakeRunner::new(&["systemctl", "launchctl", "id"]);
+        runner.reply("id -u", true, "501\n");
+        runner.reply("MainPID", true, "4242\n");
+        runner.reply("launchctl print", true, "\tpid = 4242\n");
+        let data = setup.data.display().to_string();
+        add_daemon(&runner, &setup, 4242, &[("INBAND_HOME", &data)]);
+        let mut report = Report::default();
+        let service = setup.service(manager, &runner);
+        service.install(&mut report).unwrap();
+        assert_eq!(report.failures, [] as [String; 0]);
+        assert!(service.unit().exists() || service.plist().exists());
+    }
+}
+
+/// The service must run the daemon of the data directory of the install.
+#[cfg(unix)]
+#[test]
+fn the_unit_names_a_data_directory_that_is_not_the_default() {
+    let mut setup = Setup::new("unit-dir");
+    let unit = |setup: &Setup| {
+        let runner = FakeRunner::new(&["systemctl"]);
+        let service = setup.service(Manager::Systemd, &runner);
+        service.install(&mut Report::default()).unwrap();
+        std::fs::read_to_string(service.unit()).unwrap()
+    };
+    let line = format!(
+        "ExecStart='{}' daemon --dir '{}'\n",
+        setup.binary.display(),
+        setup.data.display()
+    );
+    assert!(unit(&setup).contains(&line), "{}", unit(&setup));
+    setup.data = setup.dir.join("100%");
+    assert!(unit(&setup).contains("/100%%'\n"));
+    setup.data = setup.dir.join(".local/share/mcp-servers/inband");
+    assert!(unit(&setup).contains("' daemon\n"), "{}", unit(&setup));
+}
+
+/// A daemon that ran before the install must not stay stopped when the service does not start.
+#[test]
+fn a_daemon_that_was_stopped_starts_again_when_the_service_does_not_start() {
+    for manager in [Manager::Systemd, Manager::Launchd, Manager::RunKey] {
+        let setup = Setup::new(&format!("again-{manager:?}"));
+        let programs = ["systemctl", "launchctl", "id", "ps", "sh", "powershell"];
+        let runner = FakeRunner::new(&programs);
+        runner.reply("id -u", true, "501\n");
+        runner.reply("launchctl print", false, "");
+        runner.reply(
+            "bootstrap",
+            false,
+            "Domain does not support specified action\n",
+        );
+        runner.reply("--user restart", false, "no\n");
+        runner.reply("Run')", true, "inband:set\r\n");
+        runner.reply(
+            "Win32_Process -Filter \"Name",
+            true,
+            "inband:daemons 4242\r\n",
+        );
+        runner.reply("Win32_Process -Filter", true, "inband:stopped 1\r\n");
+        runner.reply("MethodName Create", false, "inband:failed WMI error 2\r\n");
+        let data = setup.data.display().to_string();
+        let list = add_daemon(&runner, &setup, 4242, &[("INBAND_HOME", &data)]);
+        runner.reply_once("ps xww", &list);
+        // The port is free once, then the daemon that starts again holds it.
+        runner.busy_port_after(1, 1);
+        let mut report = Report::default();
+        setup
+            .service(manager, &runner)
+            .install(&mut report)
+            .unwrap();
+        assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+        let spawn = format!("spawn {} start --dir {data}", setup.binary.display());
+        assert!(runner.calls().contains(&spawn), "{:#?}", runner.calls());
+        let text = report.lines.join("\n");
+        assert!(text.contains("runs again"), "{text}");
+    }
+}
+
+/// A fake Path in the registry, on the machine of the CI: the removal gives each byte back.
+#[cfg(windows)]
+#[test]
+fn the_path_comes_back_byte_for_byte() {
+    let path = std::env::var("PATH").ok();
+    let runner = crate::install::SystemRunner { path };
+    let setup = Setup::new("path-bytes");
+    let service = Service {
+        manager: Manager::RunKey,
+        home: &setup.dir,
+        binary: &setup.binary,
+        data: &setup.data,
+        config_home: &setup.config,
+        env: &setup.env,
+        runner: &runner,
+    };
+    let root = format!("Software\\inband-test-{}", std::process::id());
+    let open = "$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($root)\n";
+    let run = |text: &str, script: &str| {
+        let script = format!("{open}{script}");
+        service
+            .powershell(&[("root", &root), ("text", text)], &script)
+            .unwrap()
+    };
+    // The text between bars, so that its end shows.
+    let read = "if ($key.GetValueNames() -contains 'Path') { 'inband:' + $key.GetValueKind('Path') + '|' + $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') + '|' } else { 'inband:none' }";
+    let dir = r"C:\Users\Hélène O'Brien\inband";
+    let cases: &[(&str, &str, &str)] = &[
+        ("String", "", ";"),
+        ("String", r"C:\a", r"C:\a;"),
+        (
+            "ExpandString",
+            r"%USERPROFILE%\WindowsApps;",
+            r"%USERPROFILE%\WindowsApps;;",
+        ),
+        ("String", r";;C:\a;;C:\b\;;", r";;C:\a;;C:\b\;;;"),
+        ("ExpandString", ";", ";;"),
+    ];
+    for (kind, before, added) in cases {
+        run(
+            before,
+            &format!("$key.SetValue('Path', $text, '{kind}'); 'inband:done'"),
+        );
+        let change = |add: &str| service.change_path(dir, add, &root).unwrap();
+        assert_eq!(change("$true"), "added");
+        assert_eq!(run("", read), format!("{kind}|{added}{dir}|"));
+        assert_eq!(change("$true"), "present");
+        assert_eq!(change("$false"), "removed");
+        assert_eq!(run("", read), format!("{kind}|{before}|"));
+        assert_eq!(change("$false"), "absent");
+    }
+    // No value before: none after.
+    run("", "$key.DeleteValue('Path'); 'inband:done'");
+    assert_eq!(service.change_path(dir, "$true", &root).unwrap(), "added");
+    assert_eq!(run("", read), format!("ExpandString|{dir}|"));
+    assert_eq!(
+        service.change_path(dir, "$false", &root).unwrap(),
+        "removed"
+    );
+    assert_eq!(run("", read), "none");
+    // An entry that another program added behind stays.
+    run(
+        &format!(r"C:\a;{dir}\;C:\b;"),
+        "$key.SetValue('Path', $text); 'inband:done'",
+    );
+    assert_eq!(
+        service.change_path(dir, "$false", &root).unwrap(),
+        "removed"
+    );
+    assert_eq!(run("", read), r"String|C:\a;C:\b;|");
+    run(
+        "",
+        "[Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($root); 'inband:done'",
+    );
 }
 
 #[test]

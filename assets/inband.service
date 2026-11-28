@@ -3,7 +3,7 @@ Description=InBand daemon: mail between the coding agents of this user
 After=network.target
 
 [Service]
-ExecStart=@BIN@ daemon
+ExecStart=@BIN@ daemon@DIR@
 Restart=on-failure
 RestartSec=2
 
