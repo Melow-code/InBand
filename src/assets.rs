@@ -27,6 +27,14 @@ const OPENCODE_PLUGIN: &str = include_str!("../assets/opencode/inband.js");
 /// The line of the plugin that names the binary. The installer puts the full path in it.
 const PLUGIN_BIN_LINE: &str = "process.env.INBAND_BIN || \"inband\"";
 
+/// Returns the binary that the installer installs, with the extension of a program on this system:
+/// `~/.local/bin/inband`, or on Windows `%LOCALAPPDATA%\Programs\inband\inband.exe`.
+#[must_use]
+pub fn installed_binary(home: &Path, env: &EnvMap) -> PathBuf {
+    let name = format!("inband{}", std::env::consts::EXE_SUFFIX);
+    crate::platform::bin_dir(crate::platform::SYSTEM, home, env).join(name)
+}
+
 /// The configuration directories of the clients.
 #[derive(Debug, Clone)]
 pub struct ClientDirs {
@@ -36,7 +44,7 @@ pub struct ClientDirs {
     pub codex: PathBuf,
     /// `$XDG_CONFIG_HOME`, else `~/.config`.
     pub config_home: PathBuf,
-    /// `~/.local/bin/inband`: the binary that the installer installs.
+    /// The binary that the installer installs, see [`installed_binary`].
     pub binary: PathBuf,
 }
 
@@ -53,7 +61,7 @@ impl ClientDirs {
             claude: from_env("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude")),
             codex: from_env("CODEX_HOME").unwrap_or_else(|| home.join(".codex")),
             config_home: from_env("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")),
-            binary: home.join(".local/bin/inband"),
+            binary: installed_binary(home, env),
         }
     }
 

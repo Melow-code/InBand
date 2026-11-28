@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use super::*;
+use crate::assets::installed_binary;
 
 /// Finds only the programs that the test gives, and keeps each command.
 struct FakeRunner {
@@ -62,10 +63,6 @@ fn json_file(path: &Path) -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
-fn mode(path: &Path) -> u32 {
-    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-}
-
 /// The commands of all the hooks of one event.
 fn commands(settings: &Value, event: &str) -> Vec<String> {
     settings["hooks"][event]
@@ -77,8 +74,10 @@ fn commands(settings: &Value, event: &str) -> Vec<String> {
         .collect()
 }
 
+/// The data directory of the install under test. The environment of the tests has no
+/// `LOCALAPPDATA`, so on Windows it is in the fake home too.
 fn data(home: &Path) -> PathBuf {
-    home.join(".local/share/mcp-servers/inband")
+    platform::data_dir(platform::SYSTEM, home, &options(home, false).env)
 }
 
 #[test]
@@ -86,22 +85,26 @@ fn a_fresh_install_sets_up_the_daemon_and_every_client() {
     let home = home("fresh");
     let runner = FakeRunner::new(&["claude", "codex", "systemctl"]);
     let report = install(&options(&home, false), &runner).unwrap();
-    let binary = home.join(".local/bin/inband");
+    let binary = installed_binary(&home, &EnvMap::new());
     assert_eq!(report.binary, binary);
-    assert_eq!(mode(&binary), 0o755);
+    assert_eq!(
+        platform::find_executable(&binary.parent().unwrap().display().to_string(), "inband"),
+        Some(binary.clone()),
+        "the installed binary can run"
+    );
 
     let tokens = std::fs::read_to_string(data(&home).join("tokens.env")).unwrap();
-    assert_eq!(mode(&data(&home).join("tokens.env")), 0o600);
+    assert!(platform::is_private(&data(&home).join("tokens.env")));
     for name in TOKEN_VARS {
         let line = tokens.lines().find(|line| line.starts_with(name)).unwrap();
         assert_eq!(line.len(), name.len() + 1 + 64, "{line}");
     }
     let config = json_file(&data(&home).join("config.json"));
-    assert_eq!(mode(&data(&home).join("config.json")), 0o600);
+    assert!(platform::is_private(&data(&home).join("config.json")));
     assert_eq!(config["wake"]["codex"]["command"], "/usr/bin/codex");
     assert_eq!(report.port, Some(7447));
 
-    let quoted = format!("'{}'", binary.display());
+    let quoted = platform::shell_quote(&binary);
     let settings = json_file(&home.join(".claude/settings.json"));
     for event in [
         "SessionStart",
@@ -378,7 +381,7 @@ fn a_client_machine_needs_the_tokens_of_the_daemon_host() {
     let report = install(&options(&home, true), &runner).unwrap();
     assert_eq!(report.port, None);
     assert!(!data(&home).join("config.json").exists());
-    assert_eq!(mode(&data(&home).join("tokens.env")), 0o600);
+    assert!(platform::is_private(&data(&home).join("tokens.env")));
     assert!(!runner.calls().iter().any(|call| call.contains("systemctl")));
     assert!(report.todo.iter().any(|item| item.contains("ssh -N -R")));
 }

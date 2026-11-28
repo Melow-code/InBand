@@ -18,6 +18,7 @@ pub mod install;
 pub mod mcp;
 pub mod opencode_cli;
 pub mod opencode_session;
+pub mod platform;
 pub mod protocol;
 pub mod sanitize;
 pub mod shim;

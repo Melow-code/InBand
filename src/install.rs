@@ -6,13 +6,13 @@
 //! leaves the files and hooks of the user as they are.
 
 use std::fmt::Write as _;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
 use crate::assets::{ClientDirs, TEAM_COMMANDS};
 use crate::config::{EnvMap, load_bridge_config};
+use crate::platform::{self, Access};
 use crate::tokens::{apply_legacy_env, read_token_lines};
 
 const CONFIG_EXAMPLE: &str = include_str!("../assets/config.example.json");
@@ -73,13 +73,7 @@ pub struct SystemRunner {
 
 impl Runner for SystemRunner {
     fn find(&self, program: &str) -> Option<PathBuf> {
-        std::env::split_paths(self.path.as_deref()?)
-            .map(|dir| dir.join(program))
-            .find(|candidate| {
-                candidate
-                    .metadata()
-                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-            })
+        platform::find_executable(self.path.as_deref()?, program)
     }
 
     /// Runs the program without a shell, with an empty input.
@@ -133,9 +127,9 @@ impl Report {
 
 /// Installs InBand for the user of `options.home`.
 ///
-/// The steps are: the binary in `~/.local/bin`; `tokens.env` and `config.json` (or, on a machine
-/// without a daemon, a check of the tokens); Claude Code, Codex and `OpenCode` when they are on
-/// this machine; the systemd user service.
+/// The steps are: the binary (see [`crate::assets::installed_binary`]); `tokens.env` and
+/// `config.json` (or, on a machine without a daemon, a check of the tokens); Claude Code, Codex and
+/// `OpenCode` when they are on this machine; the systemd user service.
 ///
 /// # Errors
 ///
@@ -144,11 +138,12 @@ pub fn install(options: &InstallOptions, runner: &dyn Runner) -> Result<Report, 
     let mut report = Report::default();
     let home = &options.home;
     let data = crate::daemon::default_directory(&options.env)
-        .unwrap_or_else(|| home.join(".local/share/mcp-servers/inband"));
+        .unwrap_or_else(|| platform::data_dir(platform::SYSTEM, home, &options.env));
     create_private_dir(&data)?;
+    let dirs = ClientDirs::new(home, &options.env);
 
     report.step("Installing the binary");
-    let binary = install_binary(&options.source_binary, home)?;
+    let binary = install_binary(&options.source_binary, &dirs.binary)?;
     report.say(format!("{}", binary.display()));
     report.binary.clone_from(&binary);
 
@@ -163,7 +158,6 @@ pub fn install(options: &InstallOptions, runner: &dyn Runner) -> Result<Report, 
         report.port = Some(write_config(&data, runner, &options.env, &mut report)?);
     }
 
-    let dirs = ClientDirs::new(home, &options.env);
     report.step("Claude Code");
     if client_present(&dirs.claude, "claude", runner) {
         install_claude(&dirs, runner, &mut report)?;
@@ -202,11 +196,7 @@ fn client_present(dir: &Path, program: &str, runner: &dyn Runner) -> bool {
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), InstallError> {
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(io_error(dir))
+    platform::create_private_dir(dir).map_err(io_error(dir))
 }
 
 fn create_dir(dir: &Path) -> Result<(), InstallError> {
@@ -214,19 +204,15 @@ fn create_dir(dir: &Path) -> Result<(), InstallError> {
 }
 
 /// Writes a file through a temporary file, so a crash never leaves half a file. The file keeps its
-/// permissions, unless `mode` gives others.
-fn write_file(path: &Path, text: &str, mode: Option<u32>) -> Result<(), InstallError> {
-    let mode = mode.or_else(|| {
-        std::fs::metadata(path)
-            .ok()
-            .map(|meta| meta.permissions().mode() & 0o777)
-    });
+/// permissions, unless `access` gives others.
+fn write_file(path: &Path, text: &str, access: Option<Access>) -> Result<(), InstallError> {
     let temporary = path.with_extension("inband-tmp");
     std::fs::write(&temporary, text).map_err(io_error(&temporary))?;
-    if let Some(mode) = mode {
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(mode))
-            .map_err(io_error(&temporary))?;
+    match access {
+        Some(access) => platform::set_access(&temporary, access),
+        None => platform::copy_access(path, &temporary),
     }
+    .map_err(io_error(&temporary))?;
     std::fs::rename(&temporary, path).map_err(io_error(path))
 }
 
@@ -286,19 +272,18 @@ fn write_json(path: &Path, before: Option<&str>, value: &Value) -> Result<bool, 
     Ok(true)
 }
 
-/// Copies the binary to `~/.local/bin/inband` through a temporary file, so the running daemons and
-/// shims keep the old file.
-fn install_binary(source: &Path, home: &Path) -> Result<PathBuf, InstallError> {
-    let directory = home.join(".local/bin");
-    create_dir(&directory)?;
-    let target = directory.join("inband");
+/// Copies the binary to `target` (see [`crate::assets::installed_binary`]) through a temporary
+/// file, so the running daemons and shims keep the old file.
+fn install_binary(source: &Path, target: &Path) -> Result<PathBuf, InstallError> {
+    let target = target.to_owned();
+    let directory = target.parent().unwrap_or(Path::new("."));
+    create_dir(directory)?;
     let same = std::fs::canonicalize(source).ok() == std::fs::canonicalize(&target).ok();
     if !same {
         let temporary = directory.join(".inband.new");
         std::fs::copy(source, &temporary).map_err(io_error(&temporary))?;
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755))
-            .map_err(io_error(&temporary))?;
-        std::fs::rename(&temporary, &target).map_err(io_error(&target))?;
+        platform::set_access(&temporary, Access::Executable).map_err(io_error(&temporary))?;
+        platform::replace_executable(&temporary, &target).map_err(io_error(&target))?;
     }
     Ok(target)
 }
@@ -331,7 +316,7 @@ fn write_tokens(data: &Path, report: &mut Report) -> Result<(), InstallError> {
         let _ = writeln!(text, "{name}={}", random_token());
         added += 1;
     }
-    write_file(&path, &text, Some(0o600))?;
+    write_file(&path, &text, Some(Access::Private))?;
     report.say(if added == 0 {
         "every token exists, left untouched".to_owned()
     } else {
@@ -357,7 +342,7 @@ fn check_client_tokens(data: &Path) -> Result<(), InstallError> {
             path.display()
         )));
     }
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(io_error(&path))
+    platform::set_access(&path, Access::Private).map_err(io_error(&path))
 }
 
 /// Updates a v1 configuration, and returns one line for each change:
@@ -454,14 +439,8 @@ fn write_config(
     } else if before.is_some() {
         report.say("up to date");
     }
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-        .map_err(io_error(&path))?;
+    platform::set_access(&path, Access::Private).map_err(io_error(&path))?;
     Ok(u64::from(parsed.port))
-}
-
-/// Returns a path as one shell word.
-fn shell_quote(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 
 /// Replaces the hooks of InBand in the hook settings of a client, and keeps all other hooks.
@@ -569,7 +548,7 @@ fn install_claude(
     let (dir, binary) = (&dirs.claude, &dirs.binary);
     let settings_path = dir.join("settings.json");
     let (before, mut settings) = read_json(&settings_path)?;
-    let command = format!("{} hook claude", shell_quote(binary));
+    let command = format!("{} hook claude", platform::shell_quote(binary));
     let hook = |timeout: u64| json!({ "type": "command", "command": command, "timeout": timeout });
     let events = [
         ("SessionStart", hook(10)),
@@ -646,7 +625,7 @@ fn install_codex(
     let (dir, binary) = (&dirs.codex, &dirs.binary);
     let hooks_path = dir.join("hooks.json");
     let (before, mut hooks) = read_json(&hooks_path)?;
-    let command = format!("{} hook codex", shell_quote(binary));
+    let command = format!("{} hook codex", platform::shell_quote(binary));
     let hook = |message: &str| json!({ "type": "command", "command": command, "statusMessage": message, "timeout": 5 });
     let events = [
         ("SessionStart", hook("Registering the inband mailbox")),
@@ -812,8 +791,8 @@ fn install_service(
         std::fs::remove_file(&old).map_err(io_error(&old))?;
         report.say("stopped and removed the old agent-bridge service");
     }
-    let unit = SERVICE_UNIT.replace("@BIN@", &shell_quote(binary));
-    write_file(&units.join("inband.service"), &unit, Some(0o644))?;
+    let unit = SERVICE_UNIT.replace("@BIN@", &platform::shell_quote(binary));
+    write_file(&units.join("inband.service"), &unit, Some(Access::Readable))?;
     for args in [
         &["--user", "daemon-reload"][..],
         &["--user", "enable", "inband"],

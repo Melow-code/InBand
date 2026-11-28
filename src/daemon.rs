@@ -19,12 +19,12 @@ use crate::config::{
 use crate::db::{self, DbError};
 use crate::dispatch::RealWake;
 use crate::http::{AppState, MAX_BODY_BYTES, router};
+use crate::platform;
 use crate::tokens::{LoadOutcome, TokensError, load_token_env_file};
 
 /// The time that open requests get to finish when the daemon stops. A wait or a long poll can last
 /// minutes; after this time, the daemon stops it.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
-const INSTALL_DIR: &str = ".local/share/mcp-servers/inband";
 
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -68,9 +68,9 @@ pub struct DaemonOptions {
 #[must_use]
 pub fn default_directory(env: &EnvMap) -> Option<PathBuf> {
     let non_empty = |name: &str| env.get(name).filter(|value| !value.is_empty());
-    non_empty("INBAND_HOME")
-        .map(PathBuf::from)
-        .or_else(|| non_empty("HOME").map(|home| Path::new(home).join(INSTALL_DIR)))
+    non_empty("INBAND_HOME").map(PathBuf::from).or_else(|| {
+        non_empty("HOME").map(|home| platform::data_dir(platform::SYSTEM, Path::new(home), env))
+    })
 }
 
 /// Runs the daemon until it receives SIGINT or SIGTERM. `directory` `None` uses the default.
@@ -79,13 +79,18 @@ pub fn default_directory(env: &EnvMap) -> Option<PathBuf> {
 ///
 /// Returns the first error at start, or a failure of the server.
 pub async fn run(directory: Option<PathBuf>) -> Result<(), DaemonError> {
-    let env: EnvMap = std::env::vars().collect();
+    let env = platform::process_env();
     let options = DaemonOptions {
         directory,
         shutdown_grace: SHUTDOWN_GRACE,
     };
     let listener = bind(&options, env).await?;
-    serve(listener, shutdown_signal(), options.shutdown_grace).await
+    serve(
+        listener,
+        platform::shutdown_signal(),
+        options.shutdown_grace,
+    )
+    .await
 }
 
 /// A daemon that read its files and opened its socket.
@@ -94,6 +99,25 @@ pub struct Listening {
     listener: TcpListener,
     app: Router,
     bridge: Arc<Bridge>,
+}
+
+/// Makes the install directory and the token file private to the user: mode 700 and 600 on Unix,
+/// an access list with the user only on Windows. Returns the paths that other users could read
+/// before. A failure is a warning: the daemon can still run.
+pub(crate) fn make_secrets_private(directory: &Path, tokens: Option<&Path>) -> Vec<PathBuf> {
+    let mut opened = Vec::new();
+    for path in [Some(directory), tokens].into_iter().flatten() {
+        match platform::make_private(path) {
+            Ok(true) => opened.push(path.to_path_buf()),
+            Ok(false) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!(
+                "inband: warning: cannot make {} private: {error}",
+                path.display()
+            ),
+        }
+    }
+    opened
 }
 
 /// Reads the install directory and opens the socket.
@@ -116,19 +140,20 @@ pub async fn bind(options: &DaemonOptions, mut env: EnvMap) -> Result<Listening,
         env.entry("INBAND_TOKENS_FILE".to_owned())
             .or_insert_with(|| directory.join("tokens.env").display().to_string());
     }
-    match load_token_env_file(&mut env)? {
-        LoadOutcome::Loaded {
-            path,
-            private: false,
-        } => eprintln!(
-            "inband: warning: {} can be read by other users. Run: chmod 600 {}",
-            path.display(),
-            path.display()
-        ),
+    let tokens = match load_token_env_file(&mut env)? {
+        LoadOutcome::Loaded { path, .. } => Some(path),
         LoadOutcome::Missing(path) => {
             eprintln!("inband: no token file at {}", path.display());
+            None
         }
-        _ => {}
+        LoadOutcome::NoHome => None,
+    };
+    for path in make_secrets_private(&directory, tokens.as_deref()) {
+        eprintln!(
+            "inband: warning: other users could read {}. It is now private to you. If another \
+             user had access, make new tokens",
+            path.display()
+        );
     }
 
     let config_path = directory.join("config.json");
@@ -230,21 +255,6 @@ fn finished(
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(DaemonError::Serve(error)),
         Err(join) => Err(DaemonError::Serve(std::io::Error::other(join.to_string()))),
-    }
-}
-
-async fn shutdown_signal() {
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(_) => std::future::pending::<()>().await,
-        }
-    };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        () = terminate => {}
     }
 }
 

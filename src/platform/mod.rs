@@ -1,0 +1,112 @@
+//! The code that is different on each operating system. Each system has one module, with the same
+//! functions. Other modules do not use `std::os`.
+
+use std::path::{Path, PathBuf};
+
+use crate::config::EnvMap;
+
+#[cfg(unix)]
+#[path = "unix.rs"]
+mod imp;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod imp;
+// Only Windows uses it; the tests run on each system.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod acl;
+
+pub use imp::{
+    copy_access, create_private_dir, create_private_file, detach, find_executable, is_private,
+    make_private, parent_process_id, remove_tree, replace_executable, set_access, shell_quote,
+    shutdown_signal,
+};
+
+/// Who can use a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Only the user reads and writes it.
+    Private,
+    /// The user writes it, all users read it.
+    Readable,
+    /// A program that all users can run.
+    Executable,
+}
+
+/// Returns the environment of this process. `HOME` and `PATH` have these names on each system.
+#[must_use]
+pub fn process_env() -> EnvMap {
+    let mut env: EnvMap = std::env::vars().collect();
+    imp::complete_env(&mut env);
+    env
+}
+
+/// The install layouts: where the binary and the data go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum System {
+    /// Linux and macOS: `~/.local/bin` and `~/.local/share/mcp-servers/inband`.
+    Unix,
+    /// Windows: `%LOCALAPPDATA%\Programs\inband` and `%LOCALAPPDATA%\inband`.
+    Windows,
+}
+
+/// The layout of this system.
+pub const SYSTEM: System = if cfg!(windows) {
+    System::Windows
+} else {
+    System::Unix
+};
+
+/// Returns `%LOCALAPPDATA%`, else `<home>\AppData\Local`. Windows can give the name in any case.
+fn local_app_data(home: &Path, env: &EnvMap) -> PathBuf {
+    env.iter()
+        .find(|(name, value)| name.eq_ignore_ascii_case("LOCALAPPDATA") && !value.is_empty())
+        .map_or_else(
+            || home.join("AppData").join("Local"),
+            |(_, value)| PathBuf::from(value),
+        )
+}
+
+/// The default data directory of `system`: tokens, configuration, mail.
+#[must_use]
+pub fn data_dir(system: System, home: &Path, env: &EnvMap) -> PathBuf {
+    match system {
+        System::Unix => home.join(".local/share/mcp-servers/inband"),
+        System::Windows => local_app_data(home, env).join("inband"),
+    }
+}
+
+/// The directory of the installed binary of `system`.
+#[must_use]
+pub fn bin_dir(system: System, home: &Path, env: &EnvMap) -> PathBuf {
+    match system {
+        System::Unix => home.join(".local").join("bin"),
+        System::Windows => local_app_data(home, env).join("Programs").join("inband"),
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn each_system_has_its_own_layout() {
+        let home = Path::new("/h");
+        let none = EnvMap::new();
+        assert_eq!(
+            data_dir(System::Unix, home, &none),
+            home.join(".local/share/mcp-servers/inband")
+        );
+        assert_eq!(bin_dir(System::Unix, home, &none), home.join(".local/bin"));
+        let local = Path::new(r"C:\Users\dev\AppData\Local");
+        let env: EnvMap = [("LocalAppData".to_owned(), local.display().to_string())].into();
+        assert_eq!(data_dir(System::Windows, home, &env), local.join("inband"));
+        assert_eq!(
+            bin_dir(System::Windows, home, &env),
+            local.join("Programs").join("inband")
+        );
+        assert_eq!(
+            data_dir(System::Windows, home, &none),
+            home.join("AppData").join("Local").join("inband")
+        );
+    }
+}

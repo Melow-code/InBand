@@ -100,7 +100,7 @@ fn read_stdin() -> Result<String, String> {
 }
 
 fn env() -> EnvMap {
-    std::env::vars().collect()
+    inband::platform::process_env()
 }
 
 /// Runs one hook with the hook JSON on stdin.

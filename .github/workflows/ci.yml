@@ -7,13 +7,25 @@ on:
 permissions:
   contents: read
 
+# A newer push to a branch makes the older run useless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v5
 
-      # rustup is preinstalled on the runner and reads rust-toolchain.toml.
+      # rustup is preinstalled on the runners and reads rust-toolchain.toml.
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
@@ -28,6 +40,15 @@ jobs:
 
       - name: Shell syntax
         run: sh -n install.sh
+
+  audit:
+    # The dependencies are the same on all systems: one check is sufficient.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
 
       - name: Audit dependencies
         run: |
