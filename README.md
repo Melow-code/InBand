@@ -1,6 +1,6 @@
 # InBand
 
-[![CI](https://github.com/ruipedro-pinheiro/InBand/actions/workflows/ci.yml/badge.svg)](https://github.com/ruipedro-pinheiro/InBand/actions/workflows/ci.yml)
+[![CI](https://github.com/Melow-code/InBand/actions/workflows/ci.yml/badge.svg)](https://github.com/Melow-code/InBand/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [Install](#install) · [Teams](#teams) · [Reference](docs/reference.md) · [Migrating from v1](docs/migration.md)
@@ -47,7 +47,7 @@ flowchart LR
 Linux, x86_64 or ARM64.
 
 ```sh
-git clone https://github.com/ruipedro-pinheiro/InBand
+git clone https://github.com/Melow-code/InBand
 cd InBand
 ./install.sh
 ```

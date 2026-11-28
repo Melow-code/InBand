@@ -4,7 +4,7 @@ version = "2.0.0"
 edition = "2024"
 description = "Local MCP message bus for Claude Code, Codex and OpenCode sessions"
 license = "MIT"
-repository = "https://github.com/ruipedro-pinheiro/InBand"
+repository = "https://github.com/Melow-code/InBand"
 
 [lints.rust]
 unsafe_code = "forbid"
