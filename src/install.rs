@@ -13,11 +13,10 @@ use serde_json::{Value, json};
 use crate::assets::{ClientDirs, TEAM_COMMANDS};
 use crate::config::{EnvMap, load_bridge_config};
 use crate::platform::{self, Access};
+use crate::service::{Manager, Service};
 use crate::tokens::{apply_legacy_env, read_token_lines};
 
 const CONFIG_EXAMPLE: &str = include_str!("../assets/config.example.json");
-/// The systemd user unit. `@BIN@` becomes the path of the binary.
-const SERVICE_UNIT: &str = include_str!("../assets/inband.service");
 /// The marker of the Codex skills of an earlier version, which the installer now removes.
 const CODEX_SKILL_MARKER: &str = "InBand team command";
 const TOKEN_VARS: [&str; 4] = [
@@ -30,7 +29,8 @@ const TOKEN_VARS: [&str; 4] = [
 const OURS_MARKER: &str = "InBand";
 /// A text that only the v1 command files contain: the name of the v1 tool `claim_lead`.
 const V1_MARKER: &str = "claim_lead";
-const DEFAULT_PORT: u64 = 7447;
+/// The port of the daemon when `config.json` names none.
+pub(crate) const DEFAULT_PORT: u16 = 7447;
 
 #[derive(Debug, thiserror::Error)]
 pub enum InstallError {
@@ -101,6 +101,12 @@ pub struct InstallOptions {
     pub client_only: bool,
     pub service: bool,
     pub env: EnvMap,
+    /// The service manager: [`crate::service::MANAGER`], except in tests.
+    pub manager: Manager,
+    /// A binary that a package manager installed: it stays where it is, and the hooks and the
+    /// service run it from there. `None` copies the binary to the bin directory, unless it is a
+    /// Homebrew binary (see [`package_binary`]).
+    pub binary: Option<PathBuf>,
 }
 
 /// What the installer did, step by step, and what the user must still do.
@@ -109,6 +115,8 @@ pub struct Report {
     pub lines: Vec<String>,
     /// What the user still has to do.
     pub todo: Vec<String>,
+    /// The steps that failed. The command exits with an error when there is one.
+    pub failures: Vec<String>,
     /// The installed binary.
     pub binary: PathBuf,
     /// The daemon port, when this machine runs the daemon.
@@ -116,12 +124,19 @@ pub struct Report {
 }
 
 impl Report {
-    fn step(&mut self, title: &str) {
+    pub(crate) fn step(&mut self, title: &str) {
         self.lines.push(format!("\n== {title}"));
     }
 
-    fn say(&mut self, line: impl Into<String>) {
+    pub(crate) fn say(&mut self, line: impl Into<String>) {
         self.lines.push(format!("  {}", line.into()));
+    }
+
+    /// Reports a failed step. The other steps still run.
+    pub(crate) fn fail(&mut self, line: impl Into<String>) {
+        let line = line.into();
+        self.lines.push(format!("  FAILED: {line}"));
+        self.failures.push(line);
     }
 }
 
@@ -129,7 +144,7 @@ impl Report {
 ///
 /// The steps are: the binary (see [`crate::assets::installed_binary`]); `tokens.env` and
 /// `config.json` (or, on a machine without a daemon, a check of the tokens); Claude Code, Codex and
-/// `OpenCode` when they are on this machine; the systemd user service.
+/// `OpenCode` when they are on this machine; the service of the daemon (see [`crate::service`]).
 ///
 /// # Errors
 ///
@@ -137,15 +152,45 @@ impl Report {
 pub fn install(options: &InstallOptions, runner: &dyn Runner) -> Result<Report, InstallError> {
     let mut report = Report::default();
     let home = &options.home;
-    let data = crate::daemon::default_directory(&options.env)
-        .unwrap_or_else(|| platform::data_dir(platform::SYSTEM, home, &options.env));
+    let data = data_dir(home, &options.env);
     create_private_dir(&data)?;
-    let dirs = ClientDirs::new(home, &options.env);
+    let mut dirs = ClientDirs::new(home, &options.env);
 
     report.step("Installing the binary");
-    let binary = install_binary(&options.source_binary, &dirs.binary)?;
-    report.say(format!("{}", binary.display()));
+    let kept = match &options.binary {
+        Some(binary) => Some(given_binary(binary)?),
+        None => package_binary(&options.source_binary),
+    };
+    let mut state = crate::service::read_state(&data)?;
+    if let Some(binary) = &kept {
+        dirs.binary.clone_from(binary);
+        report.say(format!(
+            "{} (installed by a package manager: kept where it is)",
+            binary.display()
+        ));
+        state["binary"] = json!(binary.display().to_string());
+    } else {
+        install_binary(&options.source_binary, &dirs.binary)?;
+        report.say(format!("{}", dirs.binary.display()));
+        if let Some(object) = state.as_object_mut() {
+            object.shift_remove("binary");
+        }
+    }
+    crate::service::write_state(&data, &state)?;
+    let binary = dirs.binary.clone();
     report.binary.clone_from(&binary);
+    let service = Service {
+        manager: options.manager,
+        home,
+        binary: &binary,
+        data: &data,
+        config_home: &dirs.config_home,
+        env: &options.env,
+        runner,
+    };
+    if kept.is_none() {
+        service.add_to_path(&mut report);
+    }
 
     if options.client_only {
         report.step("Checking tokens.env");
@@ -179,7 +224,7 @@ pub fn install(options: &InstallOptions, runner: &dyn Runner) -> Result<Report, 
 
     if options.service && !options.client_only {
         report.step("Daemon service");
-        install_service(&dirs.config_home, &binary, runner, &mut report)?;
+        service.install(&mut report)?;
     }
     if options.client_only {
         report.todo.push(format!(
@@ -187,6 +232,47 @@ pub fn install(options: &InstallOptions, runner: &dyn Runner) -> Result<Report, 
         ));
     }
     Ok(report)
+}
+
+/// The data directory: `$INBAND_HOME`, else the default of this system.
+#[must_use]
+pub fn data_dir(home: &Path, env: &EnvMap) -> PathBuf {
+    crate::daemon::default_directory(env)
+        .unwrap_or_else(|| platform::data_dir(platform::SYSTEM, home, env))
+}
+
+/// Checks the binary of `inband install --binary`: an absolute path to a file.
+fn given_binary(binary: &Path) -> Result<PathBuf, InstallError> {
+    if !binary.is_absolute() {
+        return Err(InstallError::Invalid(format!(
+            "--binary needs an absolute path, not {}",
+            binary.display()
+        )));
+    }
+    if !binary.is_file() {
+        return Err(InstallError::Invalid(format!(
+            "--binary {}: no such file",
+            binary.display()
+        )));
+    }
+    Ok(binary.to_owned())
+}
+
+/// Returns the stable path of a binary that Homebrew installed, when `source` is one.
+///
+/// Homebrew keeps each version in `<prefix>/Cellar/inband/<version>/bin/inband`, and links it from
+/// `<prefix>/bin/inband`. `brew upgrade` removes the old version: the hooks and the service must
+/// name the link, never the versioned path, and a copy would stay old.
+#[must_use]
+pub fn package_binary(source: &Path) -> Option<PathBuf> {
+    let real = std::fs::canonicalize(source).ok()?;
+    let components: Vec<_> = real.components().collect();
+    let cellar = components
+        .iter()
+        .rposition(|part| part.as_os_str() == "Cellar")?;
+    let prefix: PathBuf = components[..cellar].iter().collect();
+    let link = prefix.join("bin").join(real.file_name()?);
+    (std::fs::canonicalize(&link).ok()? == real).then_some(link)
 }
 
 /// Returns `true` when the configuration directory or the program of a client exists. Some clients
@@ -205,7 +291,11 @@ fn create_dir(dir: &Path) -> Result<(), InstallError> {
 
 /// Writes a file through a temporary file, so a crash never leaves half a file. The file keeps its
 /// permissions, unless `access` gives others.
-fn write_file(path: &Path, text: &str, access: Option<Access>) -> Result<(), InstallError> {
+pub(crate) fn write_file(
+    path: &Path,
+    text: &str,
+    access: Option<Access>,
+) -> Result<(), InstallError> {
     let temporary = path.with_extension("inband-tmp");
     std::fs::write(&temporary, text).map_err(io_error(&temporary))?;
     match access {
@@ -217,7 +307,7 @@ fn write_file(path: &Path, text: &str, access: Option<Access>) -> Result<(), Ins
 }
 
 /// Reads a file, or returns `None` when it does not exist.
-fn read_optional(path: &Path) -> Result<Option<String>, InstallError> {
+pub(crate) fn read_optional(path: &Path) -> Result<Option<String>, InstallError> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -302,9 +392,32 @@ fn keep_line_ends(before: Option<&str>, text: String) -> String {
     }
 }
 
+/// What [`remove_owned`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Removal {
+    Removed,
+    Absent,
+    /// The file is not a file of InBand: it stays.
+    Kept,
+}
+
+/// Removes a file of InBand. A file without the mark of InBand belongs to the user and stays.
+pub(crate) fn remove_owned(path: &Path, report: &mut Report) -> Result<Removal, InstallError> {
+    let Some(text) = read_optional(path)? else {
+        return Ok(Removal::Absent);
+    };
+    if !text.contains(OURS_MARKER) {
+        report.say(format!("{} is yours, left untouched", path.display()));
+        return Ok(Removal::Kept);
+    }
+    std::fs::remove_file(path).map_err(io_error(path))?;
+    report.say(format!("{} removed", path.display()));
+    Ok(Removal::Removed)
+}
+
 /// Copies the binary to `target` (see [`crate::assets::installed_binary`]) through a temporary
 /// file, so the running daemons and shims keep the old file.
-fn install_binary(source: &Path, target: &Path) -> Result<PathBuf, InstallError> {
+fn install_binary(source: &Path, target: &Path) -> Result<(), InstallError> {
     let target = target.to_owned();
     let directory = target.parent().unwrap_or(Path::new("."));
     create_dir(directory)?;
@@ -315,7 +428,7 @@ fn install_binary(source: &Path, target: &Path) -> Result<PathBuf, InstallError>
         platform::set_access(&temporary, Access::Executable).map_err(io_error(&temporary))?;
         platform::replace_executable(&temporary, &target).map_err(io_error(&target))?;
     }
-    Ok(target)
+    Ok(())
 }
 
 /// Reads the tokens of a `tokens.env` text, the pre-rename names included.
@@ -793,8 +906,6 @@ fn install_opencode(dirs: &ClientDirs, report: &mut Report) -> Result<(), Instal
     Ok(())
 }
 
-/// Installs and starts the systemd user service. The old `agent-bridge` service uses the same port,
-/// so the function stops and removes it.
 /// Removes the `$lead`, `$join` and `$solo` skills of an earlier version.
 ///
 /// Codex gives the hooks `$lead x` without a skill, and Codex puts the description of each skill in
@@ -812,48 +923,9 @@ fn remove_codex_skills(dir: &Path, report: &mut Report) -> Result<(), InstallErr
     Ok(())
 }
 
-fn install_service(
-    config_home: &Path,
-    binary: &Path,
-    runner: &dyn Runner,
-    report: &mut Report,
-) -> Result<(), InstallError> {
-    let Some(systemctl) = runner.find("systemctl") else {
-        report.say("no systemctl");
-        report.todo.push(format!(
-            "Start the daemon yourself: {} daemon",
-            binary.display()
-        ));
-        return Ok(());
-    };
-    let units = config_home.join("systemd/user");
-    create_dir(&units)?;
-    let old = units.join("agent-bridge.service");
-    if old.exists() {
-        runner.run(&systemctl, &["--user", "disable", "--now", "agent-bridge"]);
-        std::fs::remove_file(&old).map_err(io_error(&old))?;
-        report.say("stopped and removed the old agent-bridge service");
-    }
-    let unit = SERVICE_UNIT.replace("@BIN@", &platform::shell_quote(binary));
-    write_file(&units.join("inband.service"), &unit, Some(Access::Readable))?;
-    for args in [
-        &["--user", "daemon-reload"][..],
-        &["--user", "enable", "inband"],
-        &["--user", "restart", "inband"],
-    ] {
-        let (ok, output) = runner.run(&systemctl, args);
-        if !ok {
-            report.say(format!(
-                "systemctl {} failed: {}",
-                args.join(" "),
-                output.trim()
-            ));
-            return Ok(());
-        }
-    }
-    report.say("service inband enabled and restarted");
-    Ok(())
-}
+#[cfg(test)]
+#[path = "install_fake.rs"]
+pub(crate) mod fake;
 
 #[cfg(test)]
 #[path = "install_tests.rs"]

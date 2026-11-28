@@ -65,11 +65,18 @@ impl ClientDirs {
         }
     }
 
-    /// Returns the directories of the user of `$HOME`, or `None` without a home directory.
+    /// Returns the directories of the user of `$HOME`, or `None` without a home directory. The
+    /// binary is the one that `inband install --binary` recorded, else the default.
     #[must_use]
     pub fn from_env(env: &EnvMap) -> Option<Self> {
         let home = env.get("HOME").filter(|home| !home.is_empty())?;
-        Some(Self::new(Path::new(home), env))
+        let mut dirs = Self::new(Path::new(home), env);
+        if let Some(binary) = crate::daemon::default_directory(env)
+            .and_then(|data| crate::service::recorded_binary(&data))
+        {
+            dirs.binary = binary;
+        }
+        Some(dirs)
     }
 
     /// `$XDG_CONFIG_HOME/opencode`.

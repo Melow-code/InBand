@@ -1,42 +1,6 @@
-use std::cell::RefCell;
-use std::collections::BTreeSet;
-
 use super::*;
 use crate::assets::installed_binary;
-
-/// Finds only the programs that the test gives, and keeps each command.
-struct FakeRunner {
-    programs: BTreeSet<&'static str>,
-    calls: RefCell<Vec<String>>,
-}
-
-impl FakeRunner {
-    fn new(programs: &[&'static str]) -> Self {
-        Self {
-            programs: programs.iter().copied().collect(),
-            calls: RefCell::new(Vec::new()),
-        }
-    }
-
-    fn calls(&self) -> Vec<String> {
-        self.calls.borrow().clone()
-    }
-}
-
-impl Runner for FakeRunner {
-    fn find(&self, program: &str) -> Option<PathBuf> {
-        self.programs
-            .contains(program)
-            .then(|| PathBuf::from(format!("/usr/bin/{program}")))
-    }
-
-    fn run(&self, program: &Path, args: &[&str]) -> (bool, String) {
-        self.calls
-            .borrow_mut()
-            .push(format!("{} {}", program.display(), args.join(" ")));
-        (true, String::new())
-    }
-}
+use crate::install::fake::FakeRunner;
 
 /// A home directory with the configuration directories of the three clients.
 fn home(name: &str) -> PathBuf {
@@ -56,6 +20,8 @@ fn options(home: &Path, client_only: bool) -> InstallOptions {
         client_only,
         service: true,
         env: [("HOME".to_owned(), home.display().to_string())].into(),
+        manager: Manager::Systemd,
+        binary: None,
     }
 }
 
@@ -546,4 +512,96 @@ fn the_codex_config_keeps_its_line_ends() {
         "model = \"o4\"\r\n\r\n[mcp_servers.inband]\r\ndefault_tools_approval_mode = \"approve\"\r\ncommand = \"/b/inband\""
     );
     std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_binary_of_a_package_manager_stays_where_it_is() {
+    let home = home("in-place");
+    let package = home
+        .join("opt/bin")
+        .join(format!("inband{}", std::env::consts::EXE_SUFFIX));
+    write(&package, "binary");
+    let mut given = options(&home, false);
+    given.binary = Some(package.clone());
+    let runner = FakeRunner::new(&["claude", "systemctl"]);
+    let report = install(&given, &runner).unwrap();
+    assert_eq!(report.binary, package);
+    let default = installed_binary(&home, &EnvMap::new());
+    assert!(!default.exists(), "no copy in the bin directory");
+    assert!(report.todo.iter().all(|item| !item.contains("PATH")));
+    let quoted = platform::shell_quote(&package);
+    let settings = json_file(&home.join(".claude/settings.json"));
+    assert_eq!(
+        commands(&settings, "SessionStart"),
+        vec![format!("{quoted} hook claude")]
+    );
+    let unit = std::fs::read_to_string(home.join(".config/systemd/user/inband.service")).unwrap();
+    assert!(
+        unit.contains(&format!("ExecStart={quoted} daemon")),
+        "{unit}"
+    );
+    // The hooks see the same binary, so the plugin that names it is not a changed file.
+    let dirs = ClientDirs::from_env(&given.env).unwrap();
+    assert_eq!(dirs.binary, package);
+    assert!(
+        dirs.changed_files().is_empty(),
+        "{:?}",
+        dirs.changed_files()
+    );
+
+    // An install without the flag copies the binary again, and forgets the kept one.
+    let report = install(&options(&home, false), &runner).unwrap();
+    assert_eq!(report.binary, default);
+    assert!(default.exists());
+    assert_eq!(ClientDirs::from_env(&given.env).unwrap().binary, default);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_given_binary_must_be_an_absolute_file() {
+    let home = home("in-place-bad");
+    for path in [PathBuf::from("inband"), home.join("missing/inband")] {
+        let mut given = options(&home, false);
+        given.binary = Some(path);
+        let error = install(&given, &FakeRunner::new(&[])).err().unwrap();
+        assert!(matches!(error, InstallError::Invalid(_)), "{error}");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_homebrew_binary_is_found_by_its_link() {
+    let home = home("homebrew");
+    let prefix = home.join("homebrew");
+    let real = prefix.join("Cellar/inband/2.1.0/bin/inband");
+    write(&real, "binary");
+    let link = prefix.join("bin/inband");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("../Cellar/inband/2.1.0/bin/inband", &link).unwrap();
+    // Linux gives the real path of the running binary, macOS can give the link.
+    let real_link = std::fs::canonicalize(&prefix).unwrap().join("bin/inband");
+    assert_eq!(package_binary(&real), Some(real_link.clone()));
+    assert_eq!(package_binary(&link), Some(real_link.clone()));
+    assert_eq!(package_binary(&home.join("inband-build")), None);
+
+    let mut brew = options(&home, false);
+    brew.source_binary = real;
+    let report = install(&brew, &FakeRunner::new(&[])).unwrap();
+    assert_eq!(report.binary, real_link);
+    assert!(!installed_binary(&home, &EnvMap::new()).exists());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_failed_service_step_is_a_failure_of_the_install() {
+    let home = home("service-fail");
+    let runner = FakeRunner::new(&["systemctl"]);
+    runner.reply("restart inband", false, "Unit failed\n");
+    let report = install(&options(&home, false), &runner).unwrap();
+    assert_eq!(
+        report.failures,
+        ["systemctl --user restart inband failed: Unit failed"]
+    );
+    let _ = std::fs::remove_dir_all(&home);
 }

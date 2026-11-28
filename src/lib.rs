@@ -21,6 +21,7 @@ pub mod opencode_session;
 pub mod platform;
 pub mod protocol;
 pub mod sanitize;
+pub mod service;
 pub mod shim;
 #[cfg(test)]
 pub mod test_support;
