@@ -235,7 +235,7 @@ async fn install(client: bool, no_service: bool, binary: Option<PathBuf>) -> Res
     for line in &report.lines {
         println!("{line}");
     }
-    if report.port.is_some() && !no_service {
+    if report.port.is_some() && !no_service && !report.port_taken {
         let data = install::data_dir(&home, &env);
         let hint = service::health_hint(service::MANAGER, &report.binary, &data);
         println!("\n== Health check");

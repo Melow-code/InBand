@@ -170,6 +170,9 @@ pub struct Report {
     pub binary: PathBuf,
     /// The daemon port, when this machine runs the daemon.
     pub port: Option<u64>,
+    /// Another program holds the port of the daemon: an answer there is not an answer of the new
+    /// daemon.
+    pub port_taken: bool,
 }
 
 impl Report {

@@ -215,6 +215,10 @@ fn a_port_that_another_program_holds_is_a_clear_failure() {
         assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
         assert!(report.failures[0].contains("did NOT restart"));
         assert!(report.failures[0].contains("127.0.0.1:7447"));
+        assert!(
+            report.port_taken,
+            "no health check: the other program would answer"
+        );
         let calls = runner.calls();
         for start in ["--user restart", "bootstrap", "MethodName Create"] {
             assert!(!calls.iter().any(|call| call.contains(start)), "{calls:#?}");

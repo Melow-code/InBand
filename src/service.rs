@@ -266,6 +266,7 @@ impl Service<'_> {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
+        report.port_taken = true;
         report.fail(format!(
             "the daemon did NOT restart: another program listens on 127.0.0.1:{port}, for example \
              a daemon that another binary or another user started. Stop it, then run: {again}"
