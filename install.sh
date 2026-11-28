@@ -7,14 +7,14 @@
 # release and checks its SHA-256. It never builds the project of the current directory.
 set -eu
 
-REPO="ruipedro-pinheiro/InBand"
+REPO="Melow-code/InBand"
 # The directory the release files are downloaded from. The tests point it at local files.
 BASE_URL=${INBAND_BASE_URL:-"https://github.com/$REPO/releases/latest/download"}
 
 usage() {
   cat <<'EOF'
 usage: ./install.sh [--client] [--no-service]
-       curl -fsSL https://github.com/ruipedro-pinheiro/InBand/releases/latest/download/install.sh | sh -s -- [options]
+       curl -fsSL https://github.com/Melow-code/InBand/releases/latest/download/install.sh | sh -s -- [options]
 
 Installs InBand: gets the inband binary, then runs `inband install`, which sets up the
 daemon and connects Claude Code, Codex and OpenCode. Safe to run again; it migrates a v1 install.

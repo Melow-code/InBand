@@ -31,7 +31,7 @@ machines.
 2. Get v2:
 
    ```sh
-   git clone https://github.com/ruipedro-pinheiro/InBand ~/src/inband
+   git clone https://github.com/Melow-code/InBand ~/src/inband
    cd ~/src/inband
    ```
 
