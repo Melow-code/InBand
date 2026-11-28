@@ -47,10 +47,11 @@ sleep 2
 case $(uname -s) in
   MINGW* | MSYS* | CYGWIN*)
     # A shim that runs holds the binary: a clear failure, then a retry works.
-    sleep 120 | "$INSTALLED" shim >/dev/null 2>&1 &
+    sleep 120 | "$INSTALLED" shim --codex >"$WORK/shim" 2>&1 &
     holder=$!
     sleep 3
     powershell -NoProfile -Command 'Get-Process inband | Format-List Id, Path'
+    cat "$WORK/shim"
     if "$INSTALLED" uninstall --purge >"$WORK/log" 2>&1; then
       cat "$WORK/log"
       die "the binary was in use"
