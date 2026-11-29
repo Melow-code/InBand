@@ -6,6 +6,9 @@ Fixed
 
 - The hooks of Codex did not run on Windows: Codex runs them in PowerShell, where a
   path in quotes is a text. Codex asks you to accept the new hooks.
+- A wake of Codex without `codex` on the `PATH`, as with the desktop application, uses
+  the program of the Codex that runs.
+- The setup says under the name of Codex that one click is left, next to its empty dot.
 
 ## 2.2.0 (2026-11-29)
 

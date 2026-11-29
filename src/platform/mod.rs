@@ -72,6 +72,27 @@ pub fn process_info(id: u32) -> Option<ProcessInfo> {
     Some(ProcessInfo { args, env })
 }
 
+/// Returns the path of a program `name` that this user runs now, or `None`.
+#[must_use]
+pub fn running_program(name: &str) -> Option<std::path::PathBuf> {
+    find_program(command_lines(), name)
+}
+
+fn find_program(lines: Vec<Vec<String>>, name: &str) -> Option<std::path::PathBuf> {
+    lines
+        .into_iter()
+        .filter_map(|line| line.into_iter().next().map(std::path::PathBuf::from))
+        .find(|program| {
+            program.is_absolute()
+                && program.is_file()
+                && program
+                    .file_name()
+                    .and_then(|file| file.to_str())
+                    .and_then(|file| file.strip_suffix(std::env::consts::EXE_SUFFIX))
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
+        })
+}
+
 /// Returns the command lines of the processes of this user, the program first.
 #[must_use]
 pub fn command_lines() -> Vec<Vec<String>> {
@@ -172,6 +193,25 @@ mod process_tests {
         );
         assert!(info.env.contains_key("PATH"));
         assert_eq!(process_info(child.id()), None, "it ended");
+    }
+
+    #[test]
+    fn a_running_program_has_the_name_and_a_full_path() {
+        let dir = std::env::temp_dir().join(format!("inband-running-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| {
+            let path = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            std::fs::write(&path, "").unwrap();
+            path.display().to_string()
+        };
+        let (other, codex) = (file("codex-helper"), file("codex"));
+        let gone = dir.join("gone").join("codex").display().to_string();
+        let line = |program: &str| vec![program.to_owned(), "app-server".to_owned()];
+        let none = [line("codex"), line(&other), line(&gone), Vec::new()];
+        assert_eq!(find_program(none.to_vec(), "codex"), None);
+        let lines = [none.to_vec(), vec![line(&codex)]].concat();
+        assert_eq!(find_program(lines, "codex"), Some(codex.into()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The process of another user is not one that this user must open again.

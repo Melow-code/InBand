@@ -47,6 +47,8 @@ export struct Agent {
     plug: Plug,
     // For the screen reader.
     label: string,
+    // What is left to do, under the name.
+    hint: string,
     // Where its cords meet the ones of its neighbours, when the line is open. 0: no cord.
     meet-x: float,
     meet-y: float,
@@ -262,6 +264,14 @@ component Socket {
         horizontal-alignment: center;
         text: agent.name;
         font-family: "Red Hat Display"; font-size: (18 * Fit.u); font-weight: 800; letter-spacing: (-0.3 * Fit.u);
+        color: Colors.ink;
+        accessible-role: none;
+    }
+    if agent.plug == Plug.confirm: Text {
+        x: 0; y: (63 * Fit.u); width: (142 * Fit.u);
+        horizontal-alignment: center;
+        text: agent.hint;
+        font-family: "Red Hat Display"; font-size: (13 * Fit.u); font-weight: 600;
         color: Colors.ink;
         accessible-role: none;
     }

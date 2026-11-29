@@ -136,9 +136,30 @@ mod codex_cli {
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
+    /// The desktop application has its program in its own directory, not on the `PATH`.
+    #[tokio::test]
+    async fn codex_wake_uses_the_codex_that_runs_when_the_command_is_not_there() {
+        const NAME: &str = "running";
+        let (_, log) = fake_codex(NAME, "exit 0");
+        let mut wake = RealWake::new().unwrap();
+        wake.find = || {
+            let dir = format!("inband-dispatch-{NAME}-{}", std::process::id());
+            Some(std::env::temp_dir().join(dir).join("codex"))
+        };
+        let result = wake
+            .dispatch(
+                &codex_target(FsPath::new("inband-no-such-codex"), "p"),
+                input(Some(CODEX_SESSION), "codex-x", "p"),
+            )
+            .await;
+        assert_eq!(result.disposition, WakeDisposition::Queued, "{result:?}");
+        assert!(fs::read_to_string(log).unwrap().contains(CODEX_SESSION));
+    }
+
     #[tokio::test]
     async fn codex_wake_fails_cleanly_without_cli_or_session() {
-        let wake = RealWake::new().unwrap();
+        let mut wake = RealWake::new().unwrap();
+        wake.find = || None;
         let missing = wake
             .dispatch(
                 &codex_target(FsPath::new("/nonexistent/codex"), "p"),
