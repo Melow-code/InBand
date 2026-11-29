@@ -42,7 +42,8 @@
 
 `inband agents` prints the agents of this machine as JSON. The state of an agent
 comes from its files after the install: `ready`, `confirm` (Codex asks the user
-to accept the hooks), `failed` or `absent`. A daemon that does not answer, or that
+to accept the hooks), `off` (you turned InBand off in Codex with
+`enabled = false`: it stays off), `failed` or `absent`. A daemon that does not answer, or that
 nothing starts, is a failed install: `"ok": false` and a non-zero exit code. With
 `--no-service`, the daemon is not part of the install.
 
@@ -69,18 +70,21 @@ What it keeps:
   valid TOML is not changed, and the agent is `failed`.
 - `inband uninstall` gives back what was there before, and removes only the
   directories that the install made. It knows the commands and the plugins of each
-  release by their contents, also without a record of the install. A command that
-  you changed stays; a plugin that you changed becomes a `.bak` file, because it
-  names the binary that goes.
+  release by their contents, also without a record of the install.
+- A command or a plugin of InBand that you changed is never lost. The install and the
+  update copy it to a `.bak` file, then write the one of InBand again. The uninstall
+  leaves a changed command in place, and renames a changed plugin to a `.bak` file,
+  because it names the binary that goes.
 - The Claude Code hooks have the form that the installed version runs. A version
   before 2.1.290 gets no waiting hook. On Windows, a path with a space needs 2.1.139
   or Git Bash, else the agent is `failed`.
 
 The Windows setup works in a new directory with a random name, and starts its
-installer while no other program can change it. Started "as administrator", it asks
-before it goes on, because it installs for the account of the administrator, and it
-works in `Program Files` in place of the temporary directory. With a silent switch,
-it does not ask.
+installer while no other program can change it. Started "as administrator", it does
+nothing: the window says to start it with a double click, and with a silent switch
+the exit code is 11. An account that always has these rights (UAC off, the built-in
+administrator) has no other way, so it works there. Exit code 10: the files are
+installed, but an agent or the daemon failed.
 
 ## Mailboxes
 

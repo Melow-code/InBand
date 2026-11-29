@@ -50,8 +50,6 @@ $process = Start-Process $Setup -PassThru
 $handle = Wait-Window $process
 [Native]::SetForegroundWindow($handle) | Out-Null
 Start-Sleep -Milliseconds 800
-# Started with the rights of an administrator, the window asks first.
-if ((Get-Names $handle) -contains 'Button: Continue') { [System.Windows.Forms.SendKeys]::SendWait('{TAB}{ENTER}'); Start-Sleep -Milliseconds 500 }
 [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
 Save-Frames $handle 'install' 'Finish' 60
 Get-Names $handle
@@ -72,7 +70,6 @@ $process = Start-Process $Setup -PassThru
 $handle = Wait-Window $process
 [Native]::SetForegroundWindow($handle) | Out-Null
 Start-Sleep -Milliseconds 800
-if ((Get-Names $handle) -contains 'Button: Continue') { [System.Windows.Forms.SendKeys]::SendWait('{TAB}{ENTER}'); Start-Sleep -Milliseconds 500 }
 Remove-Item (Join-Path $env:USERPROFILE '.claude\commands\solo.md')
 [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
 Start-Sleep -Milliseconds 500
@@ -84,7 +81,9 @@ if (-not (Test-Path (Join-Path $env:USERPROFILE '.claude\commands\solo.md'))) { 
 $entry = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' | Get-ItemProperty | Where-Object DisplayName -eq 'InBand'
 "$($entry.UninstallString) | $($entry.QuietUninstallString)"
 cmd /c "start `"`" $($entry.UninstallString)"
-for ($i = 0; $i -lt 100 -and -not ($window = Get-Process 'InBand-window' -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
+# The copy of the window, in its own directory. The installed one, which starts it, has the same name.
+$copy = '\\InBand-[0-9a-f]{32}\\InBand-window\.exe$'
+for ($i = 0; $i -lt 100 -and -not ($window = Get-Process 'InBand-window' -ErrorAction SilentlyContinue | Where-Object Path -match $copy); $i++) { Start-Sleep -Milliseconds 100 }
 if (-not $window) { throw 'no uninstall window' }
 $handle = Wait-Window $window
 [Native]::SetForegroundWindow($handle) | Out-Null

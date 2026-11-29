@@ -10,7 +10,8 @@
 ;             unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/PURGE=1]
 ; /EVENTS=<file> writes the state of each agent there, see `inband install --events`.
 ; /PURGE=1 also removes the data (tokens, configuration, mail). Exit code 10 of the setup: the
-; files are installed, but `inband install` failed.
+; files are installed, but `inband install` failed. Exit code 11, from InBand-Setup.exe: it was started
+; "as administrator", and did nothing.
 
 #ifndef AppVersion
   #error AppVersion is not set

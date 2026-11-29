@@ -4,7 +4,7 @@
 //! `INBAND_PREVIEW_THEME` the theme (`light`, `dark`).
 
 use crate::engine::Message;
-use crate::model::Plug::{Absent, Confirm, Failed, Ready, Rest, Working};
+use crate::model::Plug::{Absent, Confirm, Failed, Off, Ready, Rest, Working};
 use crate::model::{Failure, Model, Phase};
 use crate::texts::Language;
 use crate::window::SetupWindow;
@@ -23,7 +23,8 @@ pub fn apply(model: &mut Model, window: &SetupWindow) {
     model.installed = false;
     let (phase, plugs, reopen) = match state.as_str() {
         "language" => (Phase::Language, [Rest; 3], false),
-        "elevated" => (Phase::Elevated, [Rest; 3], false),
+        "refused" => (Phase::Refused, [Rest; 3], false),
+        "done-off" => (Phase::Done, [Ready, Off, Ready], false),
         "uninstall-other" => (Phase::UninstallFailed(Failure::Other), [Rest; 3], false),
         "start" | "film" => (Phase::Start, [Rest; 3], false),
         "start-two" => (Phase::Start, [Rest, Absent, Rest], false),

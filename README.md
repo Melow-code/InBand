@@ -50,8 +50,8 @@ It downloads the binary of the latest release, checks its SHA-256 and runs
 [latest release](https://github.com/Melow-code/InBand/releases/latest). It
 connects your agents in one window, in French or in English, with no command to
 type. It does not need administrator rights. The file is not signed, so
-SmartScreen can show a warning. Do not run it as administrator: InBand is for one
-account, and the window asks before it goes on.
+SmartScreen can show a warning. Start it with a double click: it refuses to run as
+administrator.
 
 <a href="https://slint.dev"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/made-with-slint-dark.svg">

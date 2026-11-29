@@ -53,6 +53,23 @@ struct App {
 ///
 /// Returns an error when this PC cannot show the window.
 pub fn run(installed: Option<PathBuf>, uninstall: bool) -> Result<(), slint::PlatformError> {
+    open(installed, uninstall, false)
+}
+
+/// Says that the program does not work "as administrator".
+///
+/// # Errors
+///
+/// As [`run`].
+pub fn refuse() -> Result<(), slint::PlatformError> {
+    open(None, false, true)
+}
+
+fn open(
+    installed: Option<PathBuf>,
+    uninstall: bool,
+    refused: bool,
+) -> Result<(), slint::PlatformError> {
     slint::BackendSelector::new()
         .backend_name("winit".to_owned())
         .renderer_name("software".to_owned())
@@ -70,10 +87,12 @@ pub fn run(installed: Option<PathBuf>, uninstall: bool) -> Result<(), slint::Pla
     } else {
         model.set_found(&engine::found());
     }
-    let first = match (uninstall, crate::windows::is_elevated()) {
-        (true, _) => Phase::UninstallAsk,
-        (false, true) => Phase::Elevated,
-        (false, false) => Phase::Start,
+    let first = if refused {
+        Phase::Refused
+    } else if uninstall {
+        Phase::UninstallAsk
+    } else {
+        Phase::Start
     };
     model.phase = if system.is_some() {
         first
@@ -204,7 +223,7 @@ fn primary(app: &mut App, window: &SetupWindow) {
         Phase::UninstallAsk | Phase::UninstallFailed(_) => {
             start_uninstall(app, window.get_checked());
         }
-        Phase::Done | Phase::Uninstalled | Phase::Elevated => close(app, window),
+        Phase::Done | Phase::Uninstalled | Phase::Refused => close(app, window),
         Phase::Running | Phase::Uninstalling => {}
     }
     show(app, window);
@@ -216,7 +235,6 @@ fn secondary(app: &mut App, window: &SetupWindow) {
             app.language = Language::English;
             app.model.phase = app.after_language;
         }
-        Phase::Elevated => app.model.phase = Phase::Start,
         Phase::Start if app.installed.is_some() && app.model.installed => {
             for agent in &mut app.model.agents {
                 if agent.is_here() {
@@ -312,7 +330,8 @@ fn plug(plug: Plug) -> ui::Plug {
     use ui::Plug as Shown;
     match plug {
         Plug::Absent => Shown::Absent,
-        Plug::Rest => Shown::Rest,
+        // Off: nothing of it is wrong, and nothing is connected.
+        Plug::Rest | Plug::Off => Shown::Rest,
         Plug::Working => Shown::Working,
         Plug::Ready => Shown::Ready,
         Plug::Confirm => Shown::Confirm,

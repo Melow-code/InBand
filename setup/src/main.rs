@@ -4,6 +4,8 @@
 //!   nothing: winget and scripts use it so.
 //! - Without one, it shows the window, and runs the installer without any page of its own.
 //! - When the window cannot open, the installer shows its pages.
+//! - Started "as administrator", it does nothing: InBand is for one account, without these rights. The
+//!   window says it in one sentence; with a switch, the exit code is [`EXIT_ADMINISTRATOR`].
 //!
 //! The same program without the installer is in the directory of InBand: the Start menu and the
 //! list of applications open it.
@@ -24,9 +26,20 @@ use std::process::ExitCode;
 
 use workdir::WorkDir;
 
+/// The setup was started "as administrator". Inno Setup uses 1 to 8, and 10 is a failed install.
+const EXIT_ADMINISTRATOR: u8 = 11;
+
 fn main() -> ExitCode {
     windows::load_from_system_only();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if windows::is_start_refused() {
+        let silent = args.iter().any(|arg| arg.starts_with('/'));
+        if !silent {
+            // Without a window, the exit code says it.
+            let _ = window::refuse();
+        }
+        return ExitCode::from(EXIT_ADMINISTRATOR);
+    }
     if engine::is_embedded() {
         if args.iter().any(|arg| arg.starts_with('/')) {
             return exit(engine::pass_through(&args));
@@ -78,7 +91,7 @@ fn directory(args: &[String]) -> Directory {
 /// Starts a copy of this program, in a directory of its own. Without one, the window opens here.
 fn run_copy(directory: &Path, uninstall: bool) -> ExitCode {
     let started = std::env::current_exe().and_then(|own| {
-        let dir = WorkDir::new(&workdir::base(windows::is_elevated()))?;
+        let dir = WorkDir::new()?;
         let program = dir.program(COPY, &std::fs::read(own)?)?;
         let mut command = std::process::Command::new(&program.path);
         command.arg(format!("{FROM}{}", directory.display()));
@@ -123,10 +136,12 @@ fn remove_own_copy() {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
-        let root = std::env::var_os("SystemRoot").unwrap_or_default();
-        let system = Path::new(&root).join("System32");
-        let mut command = engine::command(&system.join("cmd.exe"));
-        command.env(COPY_DIR, dir).current_dir(&system);
+        let cmd = engine::system_program("cmd.exe");
+        let mut command = engine::command(&cmd);
+        command.env(COPY_DIR, dir);
+        if let Some(system) = cmd.parent() {
+            command.current_dir(system);
+        }
         command.raw_arg(CLEANUP);
         // A copy that stays goes with a later run.
         let _ = command.spawn();

@@ -22,21 +22,22 @@ pub struct Program {
     _hold: File,
 }
 
-/// Where the directories go. A program with the rights of an administrator does not use the
-/// temporary directory of the user: each program of the user can write there.
-#[must_use]
-pub fn base(elevated: bool) -> PathBuf {
-    let protected = std::env::var_os("ProgramFiles").filter(|dir| elevated && !dir.is_empty());
-    protected.map_or_else(std::env::temp_dir, PathBuf::from)
-}
-
 impl WorkDir {
+    /// Makes a new directory in the temporary directory of the user.
+    ///
+    /// # Errors
+    ///
+    /// As [`WorkDir::new_in`].
+    pub fn new() -> std::io::Result<Self> {
+        Self::new_in(&std::env::temp_dir())
+    }
+
     /// Makes a new directory in `base`, and removes the ones that earlier runs left there.
     ///
     /// # Errors
     ///
     /// Returns an error when the directory cannot be made, or exists.
-    pub fn new(base: &Path) -> std::io::Result<Self> {
+    pub fn new_in(base: &Path) -> std::io::Result<Self> {
         remove_stale(base, SystemTime::now());
         let path = base.join(format!("{PREFIX}{:0NAME_CHARS$x}", rand::random::<u128>()));
         std::fs::create_dir(&path)?;
@@ -141,7 +142,10 @@ mod tests {
     #[test]
     fn each_directory_is_new_and_goes_at_the_end() {
         let base = base("new");
-        let (one, other) = (WorkDir::new(&base).unwrap(), WorkDir::new(&base).unwrap());
+        let (one, other) = (
+            WorkDir::new_in(&base).unwrap(),
+            WorkDir::new_in(&base).unwrap(),
+        );
         assert_ne!(one.path(), other.path());
         for dir in [&one, &other] {
             let name = dir.path().file_name().unwrap().to_str().unwrap();
@@ -161,7 +165,7 @@ mod tests {
     #[test]
     fn a_planted_program_is_not_used() {
         let base = base("planted");
-        let dir = WorkDir::new(&base).unwrap();
+        let dir = WorkDir::new_in(&base).unwrap();
         std::fs::write(dir.path().join("x.exe"), "planted").unwrap();
         assert!(dir.program("x.exe", b"ours").is_err());
         let program = dir.program("y.exe", b"ours").unwrap();
@@ -179,7 +183,7 @@ mod tests {
     #[test]
     fn only_the_old_directories_of_a_run_go() {
         let base = base("stale");
-        let dir = WorkDir::new(&base).unwrap();
+        let dir = WorkDir::new_in(&base).unwrap();
         let path = dir.path().to_owned();
         dir.keep();
         std::fs::create_dir(base.join("InBand-mine")).unwrap();
@@ -188,10 +192,5 @@ mod tests {
         remove_stale(&base, SystemTime::now() + 2 * STALE);
         assert!(!path.exists() && base.join("InBand-mine").exists());
         std::fs::remove_dir_all(&base).unwrap();
-    }
-
-    #[test]
-    fn only_an_elevated_run_leaves_the_directory_of_the_user() {
-        assert_eq!(super::base(false), std::env::temp_dir());
     }
 }

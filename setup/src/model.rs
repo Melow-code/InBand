@@ -10,6 +10,8 @@ pub enum Plug {
     Working,
     Ready,
     Confirm,
+    /// The user turned InBand off in the agent.
+    Off,
     Failed,
 }
 
@@ -50,8 +52,8 @@ pub enum Failure {
 pub enum Phase {
     /// The question of the language.
     Language,
-    /// The user started the setup as administrator: it asks first.
-    Elevated,
+    /// The user started it "as administrator": it does nothing.
+    Refused,
     Start,
     Running,
     Done,
@@ -194,6 +196,7 @@ impl Model {
         let plug = match event["state"].as_str() {
             Some("ready") => Plug::Ready,
             Some("confirm") => Plug::Confirm,
+            Some("off") => Plug::Off,
             Some("failed") => Plug::Failed,
             _ => Plug::Absent,
         };
@@ -272,6 +275,23 @@ mod tests {
         assert_eq!(model.links(), [(0, 1)]);
         model.ended(Some(0));
         assert_eq!(model.phase, Phase::Done);
+    }
+
+    /// An agent where the user turned InBand off is not connected, and nothing failed.
+    #[test]
+    fn an_agent_that_is_off_is_not_a_failure() {
+        let mut model = model(&["claude", "codex", "opencode"]);
+        let agents = [
+            agent("claude", "ready"),
+            agent("codex", "off"),
+            agent("opencode", "ready"),
+        ];
+        model.event(
+            &json!({ "event": "result", "ok": true, "daemon": "running", "agents": agents }),
+        );
+        assert_eq!(model.phase, Phase::Done);
+        assert_eq!(model.agents[1].plug, Plug::Off);
+        assert_eq!(model.links(), [(0, 2)]);
     }
 
     #[test]

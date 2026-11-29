@@ -3,6 +3,7 @@ PackageIdentifier: @PACKAGE@
 PackageVersion: @VERSION@
 InstallerType: inno
 Scope: user
+ElevationRequirement: elevationProhibited
 UpgradeBehavior: install
 ProductCode: '{7C2E4B0A-93D5-4F0E-8E57-1B6A2D9C4F31}_is1'
 InstallerSwitches:

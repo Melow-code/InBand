@@ -17,15 +17,30 @@ pub fn load_from_system_only() {
 #[cfg(not(windows))]
 pub fn load_from_system_only() {}
 
-/// Returns `true` when the user started this program "as administrator". An account that always has
-/// these rights, without a question, is not meant: it has no other way.
-#[cfg(windows)]
+/// How the rights of this process came. Windows numbers the kinds.
+const ELEVATION_FULL: i32 = 2;
+
+/// Returns `true` when a start with these rights is refused: the process has the rights of an
+/// administrator, and the same user also has a token without them. So it was started "as
+/// administrator", and can be started without. An account that always has these rights, because UAC is
+/// off or it is the built-in administrator, has the default kind and no other way: it works as usual.
+/// An unknown kind is not a reason to refuse.
 #[must_use]
-pub fn is_elevated() -> bool {
+pub fn is_refused(elevation: Option<i32>) -> bool {
+    elevation == Some(ELEVATION_FULL)
+}
+
+/// Returns `true` when this process was started "as administrator", see [`is_refused`].
+#[must_use]
+pub fn is_start_refused() -> bool {
+    is_refused(elevation())
+}
+
+#[cfg(windows)]
+fn elevation() -> Option<i32> {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::Security::{
         GetTokenInformation, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TokenElevationType,
-        TokenElevationTypeFull,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     let mut token: HANDLE = std::ptr::null_mut();
@@ -35,7 +50,7 @@ pub fn is_elevated() -> bool {
     // the value.
     unsafe {
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) == 0 {
-            return false;
+            return None;
         }
         let read = GetTokenInformation(
             token,
@@ -45,12 +60,41 @@ pub fn is_elevated() -> bool {
             &raw mut length,
         );
         CloseHandle(token);
-        read != 0 && kind == TokenElevationTypeFull
+        (read != 0).then_some(kind)
     }
 }
 
 #[cfg(not(windows))]
-#[must_use]
-pub fn is_elevated() -> bool {
-    false
+fn elevation() -> Option<i32> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_start_as_administrator_is_refused() {
+        // TokenElevationTypeDefault: UAC is off, the built-in administrator, or a usual account
+        // without a second token.
+        assert!(!is_refused(Some(1)));
+        // TokenElevationTypeFull: "as administrator".
+        assert!(is_refused(Some(2)));
+        // TokenElevationTypeLimited: the usual start of an administrator.
+        assert!(!is_refused(Some(3)));
+        assert!(!is_refused(Some(0)) && !is_refused(None));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_numbers_are_those_of_windows() {
+        use windows_sys::Win32::Security::{
+            TokenElevationTypeDefault, TokenElevationTypeFull, TokenElevationTypeLimited,
+        };
+        assert_eq!(TokenElevationTypeFull, ELEVATION_FULL);
+        assert!(!is_refused(Some(TokenElevationTypeDefault)));
+        assert!(!is_refused(Some(TokenElevationTypeLimited)));
+        // The call works in this process.
+        assert!(elevation().is_some());
+    }
 }

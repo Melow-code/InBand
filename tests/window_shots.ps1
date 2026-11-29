@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Force $Output | Out-Null
 $Output = (Resolve-Path $Output).Path
 
 '== States'
-$states = 'language', 'elevated', 'start', 'start-two', 'start-one', 'none', 'update', 'run-1', 'run-3', 'run-daemon', 'done', 'done-reopen',
+$states = 'language', 'refused', 'done-off', 'start', 'start-two', 'start-one', 'none', 'update', 'run-1', 'run-3', 'run-daemon', 'done', 'done-reopen',
   'done-ready', 'done-two', 'done-one', 'done-update', 'failed-agent', 'failed-daemon', 'failed-busy', 'failed-other'
 $windowStates = 'installed', 'uninstall', 'uninstalling', 'uninstalled', 'uninstall-failed', 'uninstall-other'
 function Save-State($program, $state, $theme, $scale) {

@@ -10,8 +10,7 @@ use serde_json::Value;
 
 use crate::model::EXIT_BUSY;
 use crate::texts::Language;
-use crate::windows;
-use crate::workdir::{self, Program, WorkDir};
+use crate::workdir::{Program, WorkDir};
 
 /// The installer, or nothing in the window of an installed InBand.
 const EMBEDDED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/engine.bin"));
@@ -35,11 +34,7 @@ pub fn is_embedded() -> bool {
     !EMBEDDED.is_empty()
 }
 
-/// A directory for this run, and the installer in it.
-fn engine_dir() -> std::io::Result<WorkDir> {
-    WorkDir::new(&workdir::base(windows::is_elevated()))
-}
-
+/// The installer, in a directory of this run.
 fn engine(dir: &WorkDir) -> std::io::Result<Program> {
     dir.program("InBand-Engine.exe", EMBEDDED)
 }
@@ -67,7 +62,7 @@ pub fn command(program: &Path) -> Command {
 ///
 /// Returns an error when the installer cannot start.
 pub fn pass_through(args: &[String]) -> std::io::Result<i32> {
-    let dir = engine_dir()?;
+    let dir = WorkDir::new()?;
     let engine = engine(&dir)?;
     let status = command(&engine.path).args(args).status()?;
     Ok(status.code().unwrap_or(1))
@@ -108,7 +103,7 @@ fn run_install(
     log: &Path,
     sender: &Sender<Message>,
 ) -> Option<i32> {
-    let dir = engine_dir().ok()?;
+    let dir = WorkDir::new().ok()?;
     let events = dir.path().join("events.jsonl");
     std::fs::write(&events, "").ok()?;
     // Held until the installer ends.
@@ -232,19 +227,36 @@ pub fn found() -> Value {
     inband::agents::found(Path::new(&home), &env, &runner)
 }
 
+/// The path of a program of Windows: without it, a program with this name beside ours would run.
+#[must_use]
+pub fn system_program(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot").filter(|root| !root.is_empty());
+    root.map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+        .join("System32")
+        .join(name)
+}
+
 /// Opens the details in the text editor of Windows.
 pub fn open_details(logs: &Logs) {
     if !logs.log.exists() {
         let _ = std::fs::write(&logs.log, "");
     }
     // A missing editor changes nothing for the install.
-    let _ = Command::new("notepad.exe").arg(&logs.log).spawn();
+    let _ = Command::new(system_program("notepad.exe"))
+        .arg(&logs.log)
+        .spawn();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn the_programs_of_windows_have_their_full_path() {
+        let path = system_program("notepad.exe");
+        assert!(path.components().count() > 2 && path.ends_with("System32/notepad.exe"));
+    }
 
     #[test]
     fn only_a_file_in_use_asks_to_close_the_agents() {

@@ -69,6 +69,7 @@ pub fn label(language: Language, agent: &Agent) -> String {
         Plug::Working => language.pick("branchement en cours", "connecting"),
         Plug::Ready => language.pick("prêt", "ready"),
         Plug::Confirm => language.pick("à accepter", "needs your approval"),
+        Plug::Off => language.pick("désactivé par vous", "turned off by you"),
         Plug::Failed => language.pick("pas branché, erreur", "not connected, error"),
     };
     format!("{}, {state}", agent.name)
@@ -101,6 +102,10 @@ fn agent_row(language: Language, agent: &Agent) -> String {
         (Plug::Confirm, true) => language.pick(
             "Fermez-le, puis rouvrez-le : il vous demande d’accepter InBand.",
             "Close it, then open it again: it asks you to accept InBand.",
+        ),
+        (Plug::Off, _) => language.pick(
+            "Vous y avez désactivé InBand : il le reste.",
+            "You turned InBand off there: it stays off.",
         ),
         (Plug::Failed, _) => language.pick(
             "Ses réglages n’ont pas pu être modifiés.",
@@ -323,14 +328,13 @@ pub fn texts(language: Language, model: &Model) -> Texts {
         Phase::Failed(failure) | Phase::UninstallFailed(failure) => {
             failed(language, model, failure)
         }
-        Phase::Elevated => Texts {
+        Phase::Refused => Texts {
             title: language.pick("Sans administrateur.", "No administrator."),
             body: language.pick(
-                "InBand n’a pas besoin de ces droits. Lancé ainsi, il s’installe pour le compte de l’administrateur, peut-être pas le vôtre.",
-                "InBand does not need these rights. Started this way, it installs for the account of the administrator, maybe not yours.",
+                "Lancez InBand-Setup par un double clic, sans droits d’administrateur.",
+                "Start InBand-Setup with a double click, without administrator rights.",
             ),
             primary: language.pick("Fermer", "Close"),
-            secondary: language.pick("Continuer", "Continue"),
             ..Texts::default()
         },
     }
@@ -345,6 +349,18 @@ mod tests {
         assert_eq!(Language::of("fr-CA"), Some(Language::French));
         assert_eq!(Language::of("en_US"), Some(Language::English));
         assert_eq!(Language::of("de-DE"), None);
+    }
+
+    #[test]
+    fn a_start_as_administrator_gets_one_sentence_and_no_way_on() {
+        let mut model = Model::new(true);
+        model.phase = Phase::Refused;
+        for language in [Language::French, Language::English] {
+            let texts = texts(language, &model);
+            assert_eq!(texts.body.matches('.').count(), 1);
+            assert!(texts.body.contains("InBand-Setup") && !texts.primary.is_empty());
+            assert_eq!((texts.secondary.as_str(), texts.details.as_str()), ("", ""));
+        }
     }
 
     #[test]
