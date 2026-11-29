@@ -52,6 +52,11 @@ jobs:
           cargo build --locked
           sh tests/uninstall.sh "$PWD/target/debug/inband"
 
+      - name: Test the hooks in Claude Code
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: tests/claude_windows.ps1 "$PWD/target/debug/inband.exe"
+
   audit:
     # The dependencies are the same on all systems: one check is sufficient.
     runs-on: ubuntu-latest

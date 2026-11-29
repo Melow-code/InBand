@@ -58,7 +58,12 @@ fn a_fresh_install_sets_up_the_daemon_and_every_client() {
     let home = home("fresh");
     let runner = FakeRunner::new(&["claude", "codex", "systemctl"]);
     let report = install(&options(&home, false), &runner).unwrap();
-    let binary = installed_binary(&home, &EnvMap::new());
+    check_the_daemon(&home, &report);
+    check_the_clients(&home, &report, &runner.calls());
+}
+
+fn check_the_daemon(home: &Path, report: &Report) {
+    let binary = installed_binary(home, &EnvMap::new());
     assert_eq!(report.binary, binary);
     assert_eq!(
         platform::find_executable(&binary.parent().unwrap().display().to_string(), "inband"),
@@ -66,17 +71,20 @@ fn a_fresh_install_sets_up_the_daemon_and_every_client() {
         "the installed binary can run"
     );
 
-    let tokens = std::fs::read_to_string(data(&home).join("tokens.env")).unwrap();
-    assert!(platform::is_private(&data(&home).join("tokens.env")));
+    let tokens = std::fs::read_to_string(data(home).join("tokens.env")).unwrap();
+    assert!(platform::is_private(&data(home).join("tokens.env")));
     for name in TOKEN_VARS {
         let line = tokens.lines().find(|line| line.starts_with(name)).unwrap();
         assert_eq!(line.len(), name.len() + 1 + 64, "{line}");
     }
-    let config = json_file(&data(&home).join("config.json"));
-    assert!(platform::is_private(&data(&home).join("config.json")));
+    let config = json_file(&data(home).join("config.json"));
+    assert!(platform::is_private(&data(home).join("config.json")));
     assert_eq!(config["wake"]["codex"]["command"], "/usr/bin/codex");
     assert_eq!(report.port, Some(7447));
+}
 
+fn check_the_clients(home: &Path, report: &Report, calls: &[String]) {
+    let binary = installed_binary(home, &EnvMap::new());
     let quoted = platform::shell_quote(&binary);
     let settings = json_file(&home.join(".claude/settings.json"));
     for event in [
@@ -126,7 +134,6 @@ fn a_fresh_install_sets_up_the_daemon_and_every_client() {
         "{unit}"
     );
 
-    let calls = runner.calls();
     let shim = format!(
         "/usr/bin/claude mcp add --scope user inband -- {} shim",
         binary.display()
