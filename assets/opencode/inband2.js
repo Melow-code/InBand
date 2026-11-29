@@ -106,17 +106,32 @@ async function teamCommand(sessionID, command, argument) {
  */
 function sessionWaits(wake) {
   const children = new Map();
+  const resumed = new Set();
   let closed = false;
-  function start(sessionID) {
-    if (closed || children.has(sessionID)) return;
-    const child = spawn(BIN, ["opencode", "--session", sessionID, "wait"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+  // A resumed wait leaves the session to another OpenCode that waits for it already. The first use
+  // of the session here takes the wait.
+  function start(sessionID, isResumed = false) {
+    if (closed) return;
+    if (children.has(sessionID)) {
+      if (isResumed || !resumed.delete(sessionID)) return;
+      children.get(sessionID).kill();
+    }
+    if (isResumed) resumed.add(sessionID);
+    const args = ["opencode", "--session", sessionID, "wait", ...(isResumed ? ["--resumed"] : [])];
+    const child = spawn(BIN, args, { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
     children.set(sessionID, child);
     let text = "";
     child.stdout.on("data", (chunk) => (text += chunk));
     child.stdin.on("error", () => {});
-    child.on("error", () => children.delete(sessionID));
+    const forget = () => {
+      if (children.get(sessionID) !== child) return;
+      children.delete(sessionID);
+      resumed.delete(sessionID);
+    };
+    child.on("error", forget);
     child.on("close", async () => {
-      if (children.get(sessionID) === child) children.delete(sessionID);
+      forget();
+      // Also the text of a wait that the first use of the session just ended: it comes once.
       if (closed || !text.trim()) return;
       try {
         await wake(sessionID, text.trim());
@@ -131,6 +146,25 @@ function sessionWaits(wake) {
     for (const child of children.values()) child.kill();
   }
   return { start, stop };
+}
+
+/** The most sessions that wait for their mail again when the plugin loads. */
+const RESUMED_SESSIONS = 20;
+
+/**
+ * Starts the waits of the last sessions of this location. After a restart of OpenCode, a session of a
+ * team must wake before its first use. The wait of a session in no team ends at once.
+ */
+async function resumeWaits(ctx, waits) {
+  try {
+    const directory = ctx.location.directory;
+    const page = await ctx.session.list({ directory, parentID: null, archived: false, limit: RESUMED_SESSIONS });
+    for (const session of page.data) {
+      if (!session.parentID && session.location?.directory === directory) waits.start(session.id, true);
+    }
+  } catch (error) {
+    console.error(`[inband] no waits: ${error?.message ?? error}`);
+  }
 }
 
 /** Returns the JSON Schema of a tool without the `$schema` key of the dialect. */
@@ -182,6 +216,9 @@ async function setup(ctx) {
     event.prompt.text = await teamCommand(event.sessionID, match[1], match[2].trim());
     contexts.forget(event.sessionID);
   });
+
+  // Not awaited: OpenCode waits for the setup of its plugins.
+  resumeWaits(ctx, waits);
 
   return () => waits.stop();
 }

@@ -11,6 +11,14 @@ pub(super) fn read(id: u32) -> Option<(Vec<String>, Vec<String>)> {
     Some((list("cmdline")?, list("environ")?))
 }
 
+/// The process that started a process.
+pub(super) fn parent(id: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
+    // The name of the program is between parentheses, and can have some.
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
 /// The command lines of the processes of this user.
 pub(super) fn command_lines() -> Vec<Vec<String>> {
     use std::os::unix::fs::MetadataExt as _;

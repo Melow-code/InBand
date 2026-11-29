@@ -1260,7 +1260,7 @@ async fn a_session_that_waits_wakes_once_for_its_mail() {
     let bridge = bus();
     team(&bridge, "x", "claude-lead-0001", &["claude-work-0002"]);
     let (lead, work) = (me("claude-lead-0001"), me("claude-work-0002"));
-    let wait = || bridge.wait_for_wake(&work, "claude-work-0002", 5, 3);
+    let wait = || bridge.wait_for_wake(&work, "claude-work-0002", 5, 3, false);
     let send = |text| {
         bridge
             .send(&lead, "claude-lead-0001", "claude-work-0002", text)
@@ -1354,7 +1354,7 @@ async fn a_restart_of_the_daemon_wakes_nobody_again() {
             )
             .unwrap();
         let WakeWait::Wake { last, .. } = bridge
-            .wait_for_wake(&work, "claude-work-0002", 5, 3)
+            .wait_for_wake(&work, "claude-work-0002", 5, 3, false)
             .await
             .unwrap()
         else {
@@ -1367,7 +1367,7 @@ async fn a_restart_of_the_daemon_wakes_nobody_again() {
     let bridge = start();
     lock(&bridge.db).execute("DELETE FROM wakes", []).unwrap();
     let woken = bridge
-        .wait_for_wake(&work, "claude-work-0002", 5, 3)
+        .wait_for_wake(&work, "claude-work-0002", 5, 3, false)
         .await
         .unwrap();
     assert_eq!(woken, WakeWait::Timeout);
@@ -1390,7 +1390,7 @@ async fn a_session_that_does_not_need_the_wake_is_not_woken() {
         let bridge = bus();
         team(&bridge, "x", "claude-lead-0001", &[name]);
         let (lead, work) = (me("claude-lead-0001"), me(name));
-        let (woken, ()) = tokio::join!(bridge.wait_for_wake(&work, name, 8, 3), async {
+        let (woken, ()) = tokio::join!(bridge.wait_for_wake(&work, name, 8, 3, false), async {
             bridge
                 .send(&lead, "claude-lead-0001", name, "task")
                 .unwrap();
@@ -1414,6 +1414,88 @@ async fn a_session_that_does_not_need_the_wake_is_not_woken() {
     }
 }
 
+/// The answer of `wait_for_messages` has the mail: a wake comes only when it stays unread.
+#[tokio::test(start_paused = true)]
+async fn mail_that_a_wait_gave_wakes_nobody_for_a_moment() {
+    let bridge = bus();
+    let name = "claude-work-0002";
+    team(&bridge, "x", "claude-lead-0001", &[name]);
+    let (lead, work) = (me("claude-lead-0001"), me(name));
+    let send = |text| {
+        bridge.send(&lead, "claude-lead-0001", name, text).unwrap();
+    };
+    let (woken, given) = tokio::join!(bridge.wait_for_wake(&work, name, 20, 3, false), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (given, ()) = tokio::join!(bridge.wait_for_messages(&work, name, 30, true), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            send("task");
+        });
+        given.unwrap().len()
+    });
+    assert_eq!((woken.unwrap(), given), (WakeWait::Timeout, 1));
+    // New mail wakes, and counts alone: the session has the other one.
+    send("more");
+    let woken = bridge
+        .wait_for_wake(&work, name, 20, 3, false)
+        .await
+        .unwrap();
+    assert!(
+        matches!(woken, WakeWait::Wake { unread: 1, .. }),
+        "{woken:?}"
+    );
+    let WakeWait::Wake { last, .. } = woken else {
+        unreachable!()
+    };
+    bridge.wake_delivered(&work, name, last).unwrap();
+
+    // The answer was lost: the wake comes later.
+    bridge.fetch_unread(&work, name).unwrap();
+    lock(&bridge.db).execute("DELETE FROM wakes", []).unwrap();
+    send("lost");
+    bridge
+        .wait_for_messages(&work, name, 5, true)
+        .await
+        .unwrap();
+    let start = tokio::time::Instant::now();
+    let woken = bridge
+        .wait_for_wake(&work, name, 100, 3, false)
+        .await
+        .unwrap();
+    assert!(
+        matches!(woken, WakeWait::Wake { unread: 1, .. }),
+        "{woken:?}"
+    );
+    assert!(start.elapsed() >= Duration::from_secs(59));
+}
+
+/// Another client that only started leaves the session to the one that waits for it.
+#[tokio::test(start_paused = true)]
+async fn a_resumed_wait_replaces_no_other() {
+    let bridge = bus();
+    let name = "claude-work-0002";
+    team(&bridge, "x", "claude-lead-0001", &[name]);
+    let work = me(name);
+    let (first, resumed) = tokio::join!(bridge.wait_for_wake(&work, name, 5, 3, false), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        bridge.wait_for_wake(&work, name, 5, 3, true).await.unwrap()
+    });
+    assert_eq!(
+        (first.unwrap(), resumed),
+        (WakeWait::Timeout, WakeWait::Busy)
+    );
+    let (first, second) = tokio::join!(bridge.wait_for_wake(&work, name, 5, 3, true), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        bridge
+            .wait_for_wake(&work, name, 1, 3, false)
+            .await
+            .unwrap()
+    });
+    assert_eq!(
+        (first.unwrap(), second),
+        (WakeWait::Replaced, WakeWait::Timeout)
+    );
+}
+
 /// A session with the channel has more time to read its mail.
 #[tokio::test(start_paused = true)]
 async fn the_time_to_settle_is_chosen_by_the_session() {
@@ -1424,7 +1506,10 @@ async fn the_time_to_settle_is_chosen_by_the_session() {
         .send(&me("claude-lead-0001"), "claude-lead-0001", name, "task")
         .unwrap();
     let start = tokio::time::Instant::now();
-    let woken = bridge.wait_for_wake(&me(name), name, 5, 60).await.unwrap();
+    let woken = bridge
+        .wait_for_wake(&me(name), name, 5, 60, false)
+        .await
+        .unwrap();
     assert!(matches!(woken, WakeWait::Wake { .. }));
     assert!(start.elapsed() >= Duration::from_secs(60));
 }
@@ -1436,7 +1521,7 @@ async fn only_the_session_of_a_team_member_waits_for_its_wake() {
     let (lead, work) = (me("claude-lead-0001"), me("claude-work-0002"));
     assert!(
         bridge
-            .wait_for_wake(&lead, "claude-work-0002", 1, 3)
+            .wait_for_wake(&lead, "claude-work-0002", 1, 3, false)
             .await
             .is_err()
     );
@@ -1444,15 +1529,15 @@ async fn only_the_session_of_a_team_member_waits_for_its_wake() {
     bridge.bind_session(&solo, "claude-solo-0003").unwrap();
     assert_eq!(
         bridge
-            .wait_for_wake(&solo, "claude-solo-0003", 1, 3)
+            .wait_for_wake(&solo, "claude-solo-0003", 1, 3, false)
             .await
             .unwrap(),
         WakeWait::Solo
     );
     // The newest wait replaces the others.
     let (first, second) = tokio::join!(
-        bridge.wait_for_wake(&work, "claude-work-0002", 9, 3),
-        bridge.wait_for_wake(&work, "claude-work-0002", 4, 3)
+        bridge.wait_for_wake(&work, "claude-work-0002", 9, 3, false),
+        bridge.wait_for_wake(&work, "claude-work-0002", 4, 3, false)
     );
     assert_eq!(first.unwrap(), WakeWait::Replaced);
     assert_eq!(second.unwrap(), WakeWait::Timeout);

@@ -156,7 +156,7 @@ OpenCode names the tools of the plugin `inband_send_message` and so on.
 | OpenCode 2  | The plugin waits for mail and wakes the session in its own process   |
 | OpenCode 1  | `POST /session/<session>/prompt_async` to the session of the mailbox |
 
-Claude Code needs no flag: its `Stop` hook is `async` with `asyncRewake`, the
+Claude Code needs no flag: its `Stop` and resume hooks are `async` with `asyncRewake`, the
 official way to wake an idle session. The hook waits on the daemon and ends
 with code 2 when the session has new mail. Its text has only the number of
 messages and the mailbox; the session reads its mail with `get_messages`.
@@ -165,11 +165,12 @@ messages and the mailbox; the session reads its mail with `get_messages`.
   A session in no team waits for nothing.
 - At most one wake in 30 s and 20 in an hour for a mailbox. Mail that stays
   unread wakes nobody again, also after a restart of the daemon. Mail that the
-  session reads within 3 s, or waits for with `wait_for_messages`, wakes nobody.
+  session reads within 3 s, or got from `wait_for_messages` less than 60 s ago,
+  wakes nobody.
   A wake that did not arrive comes again.
 - A wake is one turn of the model, with the cost of one turn.
 - The wait ends with the session: after `/clear`, `/solo`, the end or a crash
-  of Claude Code. A resumed session waits again after its first turn.
+  of Claude Code. A resumed session waits again at once.
 - `claude -p` does not wait.
 
 With `--dangerously-load-development-channels server:inband`, the mail arrives

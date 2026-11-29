@@ -1,6 +1,15 @@
 # Changelog
 
-## 2.2.1
+## 2.2.2
+
+Fixed
+
+- A resumed Claude Code session and, after a restart of OpenCode 2, a session of a team
+  wake for their mail before their first use.
+- Mail that `wait_for_messages` gave to a session woke it once more.
+- The wake of Codex is one line. It filled the window of Codex.
+
+## 2.2.1 (2026-11-29)
 
 Fixed
 

@@ -38,7 +38,7 @@ const PLUGIN_BIN_LINE: &str = "process.env.INBAND_BIN || \"inband\"";
 /// The SHA-256 of each command and plugin that a release published, since 2.0.0, with the plugin
 /// before the installer puts the path of the binary in it. Not by name: the user can have a command
 /// with the same name.
-const PUBLISHED: [&str; 11] = [
+const PUBLISHED: [&str; 12] = [
     "e1420e1d5da9cdd16ce2026cfe568977886781c091ea89383ba720f6862f614f",
     "66938563e7fd29f6ccf34bd629d0df47f43fddcc969d694d6bfa3f2a379d1358",
     "439c32753866e9785a901f85000b5eb33912868cfdd4b1289c810cc7fb58341c",
@@ -51,6 +51,8 @@ const PUBLISHED: [&str; 11] = [
     "1eb9aa6e2f13ba0b0b6d726f5d556b2486d6d2acf41e9b069ffa365706300b3f",
     "8735beed385a819e8c9328945121996d9f12c5b0a7948ae49f8ec8f4623418ee",
     "19057ef84f479e83a2a508e5582ef7939fa002c7f84997a3985e9df8b94bb5ed",
+    // 2.2.2.
+    "a0e982d81d30080b7b4627da4bf591b46087a403e337076dc071a47519f42b4a",
 ];
 /// The lines that only the plugin has, one for each version that the installer wrote.
 const PLUGIN_MARKS: [&str; 4] = [

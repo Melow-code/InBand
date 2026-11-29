@@ -103,6 +103,17 @@ fn is_codex_app(system: System, apps: &str, program: &str, args: &[String]) -> b
     ours && !program.contains("/../") && args.iter().any(|arg| arg == "app-server")
 }
 
+/// Returns the ids of the processes that started this one, the nearest first.
+#[must_use]
+pub fn ancestors() -> Vec<u32> {
+    const MOST: usize = 16;
+    let parent = |id: &u32| process::parent(*id).filter(|parent| *parent != 0 && parent != id);
+    std::iter::successors(Some(std::process::id()), parent)
+        .skip(1)
+        .take(MOST)
+        .collect()
+}
+
 /// Returns the command lines of the processes of this user, the program first.
 #[must_use]
 pub fn command_lines() -> Vec<Vec<String>> {
@@ -226,6 +237,11 @@ mod process_tests {
         let other = ["codex".to_owned(), "exec-server".to_owned()];
         let program = "/Applications/Codex.app/Contents/Resources/codex";
         assert!(!is_codex_app(System::Unix, apps, program, &other));
+    }
+
+    #[test]
+    fn the_ancestors_start_with_the_parent() {
+        assert_eq!(ancestors().first().copied(), parent_process_id());
     }
 
     /// The process of another user is not one that this user must open again.

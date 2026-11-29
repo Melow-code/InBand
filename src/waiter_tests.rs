@@ -70,7 +70,14 @@ async fn a_refusal_ends_the_wait() {
         let client = Client::new(&url, "claude", None).unwrap();
         let waited = tokio::time::timeout(
             Duration::from_secs(3),
-            wait(&client, "claude-x-0001", SESSION, SETTLE_SECONDS, || true),
+            wait(
+                &client,
+                "claude-x-0001",
+                SESSION,
+                SETTLE_SECONDS,
+                Kind::Used,
+                || true,
+            ),
         )
         .await;
         assert_eq!(waited.is_ok(), ends, "{status}");

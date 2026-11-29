@@ -141,9 +141,8 @@ SQLite stores the mail on your computer. It stays unread until `get_messages`.
 
 Claude Code:
 
-- An idle session wakes for its mail after its first turn, with a background
-  `Stop` hook. At most one wake in 30 s and 20 in an hour for a session. A wake
-  is one turn of the model. See
+- An idle session of a team wakes for its mail, with a background hook. At most
+  one wake in 30 s and 20 in an hour for a session. A wake is one turn of the model. See
   [waking idle sessions](docs/reference.md#waking-idle-sessions).
 - The text of the mail is in the answer of `get_messages`, not in the wake. With
   `--dangerously-load-development-channels server:inband`, a research preview of
@@ -157,7 +156,8 @@ from the Microsoft Store or `/Applications`, while it runs.
 
 OpenCode:
 
-- OpenCode 2 wakes its sessions itself, when they were used since it started.
+- OpenCode 2 wakes its sessions itself: those used since it started, and of the last 20
+  of each open project, those in a team.
 - Start OpenCode 1 with `opencode --port 14096`, so the daemon can wake it.
 
 Security:

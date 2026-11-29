@@ -51,6 +51,13 @@ fn claude_command(binary: &Path) -> String {
     hook_text(&form.events(binary)[0].1).unwrap()
 }
 
+/// The hooks of the start of a session: the one that gives the mailbox, and the wait.
+fn start_commands(binary: &Path) -> Vec<String> {
+    let start = claude_command(binary);
+    let wait = format!("{start}-wait");
+    vec![start, wait]
+}
+
 /// The data directory of the install under test. The environment of the tests has no
 /// `LOCALAPPDATA`, so on Windows it is in the fake home too.
 fn data(home: &Path) -> PathBuf {
@@ -98,11 +105,11 @@ fn check_the_clients(home: &Path, report: &Report, calls: &[String]) {
         "Stop",
         "SessionEnd",
     ] {
-        assert_eq!(
-            commands(&settings, event),
-            vec![claude_command(&binary)],
-            "{event}"
-        );
+        let mut expected = vec![claude_command(&binary)];
+        if event == "SessionStart" {
+            expected = start_commands(&binary);
+        }
+        assert_eq!(commands(&settings, event), expected, "{event}");
     }
     let codex_hooks = json_file(&home.join(".codex/hooks.json"));
     for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
@@ -500,8 +507,22 @@ fn the_json_files_of_the_user_keep_their_order_indent_and_line_ends() {
         ),
     );
     let mut ours = String::new();
+    let hook_group = |command: &str, rest: &str| {
+        format!(
+            "\n\t\t\t{{\n\t\t\t\t\"hooks\": [\n\t\t\t\t\t{{\n\t\t\t\t\t\t\"type\": \"command\",\n\t\t\t\t\t\t\"command\": {command},\n\t\t\t\t\t\t{rest}\n\t\t\t\t\t}}\n\t\t\t\t]\n\t\t\t}}"
+        )
+    };
+    let wait = format!("{}-wait\"", command.strip_suffix('"').unwrap());
+    let waits =
+        "\"timeout\": 86400,\n\t\t\t\t\t\t\"async\": true,\n\t\t\t\t\t\t\"asyncRewake\": true";
+    write!(
+        ours,
+        ",\n\t\t\"SessionStart\": [{},{}\n\t\t]",
+        hook_group(&command, "\"timeout\": 10"),
+        hook_group(&wait, waits)
+    )
+    .unwrap();
     for (event, timeout) in [
-        ("SessionStart", 10),
         ("UserPromptSubmit", 10),
         ("PostToolUse", 5),
         ("SessionEnd", 5),
@@ -547,7 +568,7 @@ fn a_binary_of_a_package_manager_stays_where_it_is() {
     let settings = json_file(&home.join(".claude/settings.json"));
     assert_eq!(
         commands(&settings, "SessionStart"),
-        vec![claude_command(&package)]
+        start_commands(&package)
     );
     let unit = std::fs::read_to_string(home.join(".config/systemd/user/inband.service")).unwrap();
     assert!(
@@ -759,6 +780,24 @@ fn the_hooks_of_other_tools_stay_and_every_old_hook_of_inband_goes() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The prompt of the user stays.
+#[test]
+fn only_the_old_codex_prompt_becomes_the_short_one() {
+    let example: Value = serde_json::from_str(CONFIG_EXAMPLE).unwrap();
+    for (prompt, changed) in [(OLD_CODEX_PROMPT, true), ("mine {mailbox}", false)] {
+        let mut config = example.clone();
+        config["wake"]["codex"]["prompt"] = json!(prompt);
+        let changes = migrate_config(&mut config);
+        assert_eq!(changes.len(), usize::from(changed), "{changes:?}");
+        let expected = if changed {
+            example["wake"]["codex"]["prompt"].clone()
+        } else {
+            json!(prompt)
+        };
+        assert_eq!(config["wake"]["codex"]["prompt"], expected);
+    }
+}
+
 /// The binary of a package manager can have another name: its hooks go when the binary changes.
 #[test]
 fn the_hooks_of_the_previous_binary_are_replaced() {
@@ -775,7 +814,7 @@ fn the_hooks_of_the_previous_binary_are_replaced() {
             &json_file(&home.join(".claude/settings.json")),
             "SessionStart"
         ),
-        vec![claude_command(&binary)]
+        start_commands(&binary)
     );
     let _ = std::fs::remove_dir_all(&home);
 }

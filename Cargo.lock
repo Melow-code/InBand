@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "inband"
-version = "2.2.1"
+version = "2.2.2"
 dependencies = [
  "axum",
  "clap",
