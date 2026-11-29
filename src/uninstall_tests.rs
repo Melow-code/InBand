@@ -857,7 +857,7 @@ fn a_change_of_the_user_is_never_lost() {
             }
             let active = home.path(path).exists();
             // A plugin would name a binary that is gone. A command stays the last change.
-            assert_eq!(active, path.ends_with(".md"), "{path}");
+            assert_eq!(active, !path.contains("plugin"), "{path}");
             if active {
                 assert_eq!(home.read(path), mine[installs]);
             }

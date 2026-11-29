@@ -174,6 +174,6 @@ fn a_mark_and_mixed_line_ends_stay() {
         let (added, removed) = round(&text);
         assert!(!added.contains(OLD), "{added}");
         assert_eq!(removed.trim_end(), left.trim_end(), "{text:?}");
-        assert!(added.starts_with(mark) == text.starts_with(mark));
+        assert_eq!(added.starts_with(mark), text.starts_with(mark));
     }
 }
