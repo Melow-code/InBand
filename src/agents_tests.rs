@@ -64,6 +64,13 @@ fn codex_is_ready_when_its_hook_ran() {
         .unwrap();
     }
     assert!(codex_hook_ran_after(&data, start));
+    // An older session that calls again is not a new hook that was accepted.
+    let db = crate::db::open(&data.join("bridge.db")).unwrap();
+    let hour_ago = crate::db::iso(SystemTime::now() - std::time::Duration::from_hours(1));
+    db.execute("UPDATE codex_sessions SET registered_at = ?1", [hour_ago])
+        .unwrap();
+    drop(db);
+    assert!(!codex_hook_ran_after(&data, start));
     let later = SystemTime::now() + std::time::Duration::from_mins(1);
     assert!(!codex_hook_ran_after(&data, later));
     std::fs::remove_dir_all(&data).unwrap();

@@ -198,9 +198,13 @@ async fn hook(client: HookClient) -> Result<ExitCode, String> {
 async fn claude_wait(payload: &Value) -> Result<ExitCode, String> {
     let env = env();
     let session = payload["session_id"].as_str().unwrap_or_default();
-    let Some(process) = ClaudeProcess::find(&env, session).filter(|process| !process.has_channel())
-    else {
+    let Some(process) = ClaudeProcess::find(&env, session) else {
         return Ok(ExitCode::SUCCESS);
+    };
+    let settle = if process.has_channel() {
+        waiter::CHANNEL_SETTLE_SECONDS
+    } else {
+        waiter::SETTLE_SECONDS
     };
     let directory = hooks::mailbox_directory(
         env.get("CLAUDE_PROJECT_DIR").map(String::as_str),
@@ -209,7 +213,7 @@ async fn claude_wait(payload: &Value) -> Result<ExitCode, String> {
     let mailbox = hooks::claude_mailbox(directory, session);
     let daemon = Client::from_env("claude", env.clone()).map_err(|error| error.to_string())?;
     Ok(
-        match waiter::wait(&daemon, &mailbox, session, || process.is_alive()).await {
+        match waiter::wait(&daemon, &mailbox, session, settle, || process.is_alive()).await {
             Some(text) => {
                 eprintln!("{text}");
                 ExitCode::from(2)
@@ -230,7 +234,10 @@ async fn opencode_wait(daemon: &Client, session: &str) -> Result<String, String>
         let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
         watched.store(false, Ordering::Relaxed);
     });
-    let text = waiter::wait(daemon, &mailbox, session, || open.load(Ordering::Relaxed)).await;
+    let text = waiter::wait(daemon, &mailbox, session, waiter::SETTLE_SECONDS, || {
+        open.load(Ordering::Relaxed)
+    })
+    .await;
     Ok(text.unwrap_or_default())
 }
 

@@ -9,10 +9,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use reqwest::Method;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::client::Client;
+use crate::client::{Client, ClientError};
 use crate::config::EnvMap;
+use crate::hooks::HOOK_TIMEOUT;
 use crate::platform;
 use crate::protocol::unread_text;
 
@@ -22,15 +23,22 @@ const ALIVE_CHECK: Duration = Duration::from_secs(5);
 /// Claude Code stops the hook after 24 hours: it ends itself before.
 const LONGEST: Duration = Duration::from_hours(23);
 
+/// The time that a session has to read its mail itself, before a wake.
+pub const SETTLE_SECONDS: u64 = 3;
+/// The same with the channel of Claude Code: the mail is in the session already. The wake is for a
+/// channel that is asked for and not available.
+pub const CHANNEL_SETTLE_SECONDS: u64 = 60;
+
 /// Waits until the session must read its mail, and returns the text for it. Returns `None` when the
-/// session ends (`is_alive`), is in no team, or has a newer wait.
+/// session ends (`is_alive`), is in no team, has a newer wait, or when the daemon refuses it.
 pub async fn wait(
     client: &Client,
     mailbox: &str,
     session: &str,
+    settle_seconds: u64,
     is_alive: impl Fn() -> bool,
 ) -> Option<String> {
-    let path = format!("/wake?mailbox={mailbox}&timeout={POLL_SECONDS}");
+    let path = format!("/wake?mailbox={mailbox}&timeout={POLL_SECONDS}&settle={settle_seconds}");
     let poll = async {
         loop {
             let reply = client
@@ -39,16 +47,36 @@ pub async fn wait(
                     &path,
                     None,
                     Some(session),
-                    Duration::from_secs(POLL_SECONDS + 15),
+                    Duration::from_secs(POLL_SECONDS + settle_seconds + 15),
                 )
                 .await;
-            let Ok(reply) = reply else {
+            let reply = match reply {
+                Ok(reply) => reply,
+                // Another session has the mailbox, or the daemon is older: the answer stays.
+                Err(ClientError::Refused { status, .. })
+                    if status.is_client_error() && status.as_u16() != 429 =>
+                {
+                    return None;
+                }
                 // The daemon can restart during the wait.
-                tokio::time::sleep(RETRY).await;
-                continue;
+                Err(_) => {
+                    tokio::time::sleep(RETRY).await;
+                    continue;
+                }
             };
             match reply["state"].as_str() {
                 Some("wake") => {
+                    let body = json!({ "mailbox": mailbox, "last": reply["last"] });
+                    // Without it, the next wait wakes the session for the same mail.
+                    let _ = client
+                        .request(
+                            Method::POST,
+                            "/wake",
+                            Some(&body),
+                            Some(session),
+                            HOOK_TIMEOUT,
+                        )
+                        .await;
                     let unread = reply["unread"].as_u64().unwrap_or(1);
                     return Some(unread_text(
                         mailbox,
@@ -119,7 +147,8 @@ impl ClaudeProcess {
             && Self::read(&self.file).is_some_and(|now| now.session == self.session)
     }
 
-    /// Returns `true` when the process runs with the InBand channel: it gets its mail there.
+    /// Returns `true` when the process was started with the InBand channel: it gets its mail there,
+    /// unless the channel is not available.
     #[must_use]
     pub fn has_channel(&self) -> bool {
         platform::process_info(self.id).is_some_and(|info| is_channel(&info.args))

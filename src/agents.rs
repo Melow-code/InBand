@@ -233,8 +233,8 @@ impl Setup<'_> {
         }
     }
 
-    /// Codex runs a new or changed hook only after the user accepts it. A hook of Codex that
-    /// reached the daemon after the last change proves that the user did.
+    /// Codex runs a new or changed hook only after the user accepts it. A session that a hook of
+    /// Codex registered after the last change proves that the user did.
     fn check_codex(&self, changed: bool) -> Result<AgentState, InstallError> {
         let path = self.dirs.codex.join("hooks.json");
         let (_, hooks) = read_json(&path)?;
@@ -300,7 +300,8 @@ fn opencode_major(text: &str) -> Option<u32> {
     text[start..].split('.').next()?.trim().parse().ok()
 }
 
-/// Returns `true` when a Codex session reached the daemon after `time`.
+/// Returns `true` when a Codex session started after `time`: its `SessionStart` hook registered it. A
+/// later call of an older session proves nothing.
 fn codex_hook_ran_after(data: &Path, time: SystemTime) -> bool {
     let path = data.join("bridge.db");
     if !path.is_file() {
@@ -309,11 +310,11 @@ fn codex_hook_ran_after(data: &Path, time: SystemTime) -> bool {
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
     rusqlite::Connection::open_with_flags(path, flags)
         .and_then(|db| {
-            db.query_row("SELECT MAX(last_seen) FROM codex_sessions", [], |row| {
+            db.query_row("SELECT MAX(registered_at) FROM codex_sessions", [], |row| {
                 row.get::<_, Option<String>>(0)
             })
         })
-        .is_ok_and(|seen| seen.is_some_and(|seen| seen > crate::db::iso(time)))
+        .is_ok_and(|start| start.is_some_and(|start| start > crate::db::iso(time)))
 }
 
 /// The file where Claude Code keeps the MCP servers of the user.

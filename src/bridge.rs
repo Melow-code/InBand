@@ -41,7 +41,10 @@ const SELF_WAKE: WakeLimits = WakeLimits {
     max_per_hour: 20,
 };
 /// A session that works reads its mail within this time, and needs no wake.
-const WAKE_SETTLE: Duration = Duration::from_secs(3);
+const MIN_SETTLE_SECONDS: u64 = 3;
+const MAX_SETTLE_SECONDS: u64 = 120;
+/// The start of a setting: the newest message that a mailbox woke for.
+const WOKEN: &str = "woken:";
 const WAKER_TICK: Duration = Duration::from_secs(1);
 const MAX_HISTORY: u32 = 500;
 /// The maximum number of messages that one sender sends in one minute.
@@ -312,8 +315,6 @@ pub struct Bridge {
     retries: Mutex<HashMap<String, RetryState>>,
     /// The session that waits for its wake, for each mailbox: the id of its wait.
     wakers: Mutex<HashMap<String, u64>>,
-    /// The newest message that each mailbox was woken for.
-    woken: Mutex<HashMap<String, i64>>,
     /// The source of the ids of the long polls and of the wake generations.
     next_id: AtomicU64,
     started_at: String,
@@ -347,8 +348,9 @@ struct WakeLimits {
 /// What a wait for a wake gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WakeWait {
-    /// The session must read its mail: the number of unread messages.
-    Wake(usize),
+    /// The session must read its mail: the number of unread messages, and the newest. The session
+    /// says with [`Bridge::wake_delivered`] that it woke for it.
+    Wake { unread: usize, last: i64 },
     /// The time ended.
     Timeout,
     /// Another wait of the same mailbox started.
@@ -432,7 +434,6 @@ impl Bridge {
             send_times: Mutex::default(),
             retries: Mutex::default(),
             wakers: Mutex::default(),
-            woken: Mutex::default(),
             next_id: AtomicU64::new(1),
             started_at: iso_now(),
         })
@@ -1422,8 +1423,8 @@ impl Bridge {
     /// so the daemon needs no way into its client. The answer has no content of a message.
     ///
     /// A wake obeys the limits of [`SELF_WAKE`], and comes once for the same mail: mail that stays
-    /// unread wakes nobody again. It does not come while the session waits with
-    /// `wait_for_messages`, or reads its mail within [`WAKE_SETTLE`].
+    /// unread wakes nobody again after [`Bridge::wake_delivered`]. It does not come while the
+    /// session waits with `wait_for_messages`, or reads its mail within `settle_seconds`.
     ///
     /// # Errors
     ///
@@ -1434,6 +1435,7 @@ impl Bridge {
         caller: &Caller,
         mailbox_raw: &str,
         timeout_seconds: u64,
+        settle_seconds: u64,
     ) -> Result<WakeWait, BridgeError> {
         let mailbox = self.acting_mailbox(caller, mailbox_raw, "mailbox")?;
         if self.role_of(&mailbox)? == Role::Solo {
@@ -1446,24 +1448,32 @@ impl Bridge {
             mailbox: mailbox.clone(),
             id,
         };
+        let replaced = || lock(&self.wakers).get(&mailbox) != Some(&id);
+        let settle = settle_seconds.clamp(MIN_SETTLE_SECONDS, MAX_SETTLE_SECONDS);
         let mut events = self.events.subscribe();
         let deadline = tokio::time::Instant::now()
             + Duration::from_secs(timeout_seconds.clamp(1, MAX_SUBSCRIBE_SECONDS));
         let mut check = true;
         loop {
             if check {
-                let unread = self.unread_after_wake(&mailbox)?;
-                let limited = self.suppression(&mailbox, SELF_WAKE)?.is_some();
-                if unread.is_empty() {
+                // The user can take the session out of its team at any time.
+                if self.role_of(&mailbox)? == Role::Solo {
+                    return Ok(WakeWait::Solo);
+                }
+                if self.unread_after_wake(&mailbox)?.is_empty() {
                     check = false;
-                } else if !limited && !lock(&self.listeners).waits.contains_key(&mailbox) {
-                    tokio::time::sleep(WAKE_SETTLE).await;
-                    let unread = self.unread_after_wake(&mailbox)?;
-                    if lock(&self.wakers).get(&mailbox) != Some(&id) {
-                        return Ok(WakeWait::Replaced);
+                } else if self.can_wake(&mailbox)? {
+                    for _ in 0..settle {
+                        tokio::time::sleep(WAKER_TICK).await;
+                        if replaced() {
+                            return Ok(WakeWait::Replaced);
+                        }
                     }
-                    if let Some(last) = unread.last() {
-                        lock(&self.woken).insert(mailbox.clone(), last.id);
+                    let unread = self.unread_after_wake(&mailbox)?;
+                    if self.role_of(&mailbox)? != Role::Solo
+                        && self.can_wake(&mailbox)?
+                        && let Some(last) = unread.last()
+                    {
                         self.record_wake(
                             &mailbox,
                             &WakeResult {
@@ -1471,7 +1481,13 @@ impl Bridge {
                                 detail: "the session waited for it".to_owned(),
                             },
                         );
-                        return Ok(WakeWait::Wake(unread.len()));
+                        return Ok(WakeWait::Wake {
+                            unread: unread.len(),
+                            last: last.id,
+                        });
+                    }
+                    if tokio::time::Instant::now() < deadline {
+                        continue;
                     }
                 }
             }
@@ -1484,15 +1500,56 @@ impl Bridge {
                 Ok(Err(broadcast::error::RecvError::Closed)) => return Ok(WakeWait::Timeout),
                 Err(_) => {}
             }
-            if lock(&self.wakers).get(&mailbox) != Some(&id) {
+            if replaced() {
                 return Ok(WakeWait::Replaced);
             }
         }
     }
 
+    /// Returns `true` when the limits allow a wake, and the session does not wait for its mail.
+    fn can_wake(&self, mailbox: &str) -> Result<bool, BridgeError> {
+        Ok(!lock(&self.listeners).waits.contains_key(mailbox)
+            && self.suppression(mailbox, SELF_WAKE)?.is_none())
+    }
+
+    /// Keeps that the session of a mailbox woke for its mail up to the message `last`. Without it,
+    /// the next wait wakes the session for the same mail: a wake can be lost on its way.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the caller cannot act for the mailbox, or the database fails.
+    pub fn wake_delivered(
+        &self,
+        caller: &Caller,
+        mailbox_raw: &str,
+        last: i64,
+    ) -> Result<(), BridgeError> {
+        let mailbox = self.acting_mailbox(caller, mailbox_raw, "mailbox")?;
+        let last = last.max(self.woken(&mailbox)?);
+        lock(&self.db).execute(
+            "INSERT INTO settings(key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = ?2, updated_at = ?3",
+            params![format!("{WOKEN}{mailbox}"), last.to_string(), iso_now()],
+        )?;
+        Ok(())
+    }
+
+    /// The newest message that a mailbox woke for. It is in the database: after a restart of the
+    /// daemon, the same mail wakes nobody again.
+    fn woken(&self, mailbox: &str) -> Result<i64, BridgeError> {
+        let value: Option<String> = lock(&self.db)
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [format!("{WOKEN}{mailbox}")],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value.and_then(|value| value.parse().ok()).unwrap_or(0))
+    }
+
     /// The unread messages that came after the last wake of the mailbox.
     fn unread_after_wake(&self, mailbox: &str) -> Result<Vec<MessageRow>, BridgeError> {
-        let woken = lock(&self.woken).get(mailbox).copied().unwrap_or(0);
+        let woken = self.woken(mailbox)?;
         let mut unread = self.unread_of(mailbox)?;
         unread.retain(|message| message.id > woken);
         Ok(unread)

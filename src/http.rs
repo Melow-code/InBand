@@ -45,7 +45,7 @@ pub fn router(state: AppState, extra: Router) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/subscribe", get(subscribe))
-        .route("/wake", get(wake))
+        .route("/wake", get(wake).post(wake_delivered))
         .route("/presence", post(presence))
         .route("/claude/hook", get(claude_hook))
         .route("/codex/hook", post(codex_hook))
@@ -271,6 +271,31 @@ async fn subscribe(
 struct WakeQuery {
     mailbox: String,
     timeout: Option<u64>,
+    settle: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct WakeDelivered {
+    mailbox: String,
+    last: i64,
+}
+
+/// The session woke for its mail.
+async fn wake_delivered(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    body: Option<Json<WakeDelivered>>,
+) -> Response {
+    let Some(Json(body)) = body else {
+        return error(StatusCode::BAD_REQUEST, "expected {mailbox, last}");
+    };
+    match state
+        .bridge
+        .wake_delivered(&caller, &body.mailbox, body.last)
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(failure) => bridge_error(&failure),
+    }
 }
 
 /// The long poll of a session that waits for its wake. The answer has no content of a message.
@@ -282,11 +307,11 @@ async fn wake(
     let timeout = query.timeout.unwrap_or(DEFAULT_SUBSCRIBE_SECONDS);
     let waited = state
         .bridge
-        .wait_for_wake(&caller, &query.mailbox, timeout)
+        .wait_for_wake(&caller, &query.mailbox, timeout, query.settle.unwrap_or(0))
         .await;
     match waited {
-        Ok(WakeWait::Wake(unread)) => {
-            Json(json!({ "state": "wake", "unread": unread })).into_response()
+        Ok(WakeWait::Wake { unread, last }) => {
+            Json(json!({ "state": "wake", "unread": unread, "last": last })).into_response()
         }
         Ok(WakeWait::Timeout) => Json(json!({ "state": "timeout" })).into_response(),
         Ok(WakeWait::Replaced) => Json(json!({ "state": "replaced" })).into_response(),
