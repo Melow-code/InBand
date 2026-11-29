@@ -37,15 +37,22 @@
 | `--no-service` | Skips the service                                                 |
 | `--binary P`   | Uses the binary at `P` and does not copy it (package managers)    |
 | `--client`     | Machine without a daemon, see [Client machines](#client-machines) |
+| `--json`       | Prints one JSON event on each line: the real state of each agent, then the result |
+| `--events P`   | Writes the same events to the file `P`                             |
+
+`inband agents` prints the agents of this machine as JSON. The state of an agent
+comes from its files after the install: `ready`, `confirm` (Codex asks the user
+to accept the hooks), `failed` or `absent`. A daemon that does not answer is a
+failed install.
 
 A client counts as found when its configuration directory or its binary
 exists. Per client, the installer writes:
 
 | Client      | Hooks                                                      | Tools                                  | Team commands                          |
 | ----------- | ---------------------------------------------------------- | -------------------------------------- | -------------------------------------- |
-| Claude Code | SessionStart, UserPromptSubmit, PostToolUse, SessionEnd in `settings.json` | `claude mcp add --scope user inband -- inband shim` | `~/.claude/commands/{lead,join,solo}.md` |
-| Codex       | SessionStart, UserPromptSubmit, Stop in `hooks.json`       | `codex mcp add inband -- inband shim --codex`, without approval prompts | none: the hook reads `$lead x` itself  |
-| OpenCode    | none: the plugin                                           | `~/.config/opencode/plugin/inband.js`  | `~/.config/opencode/command/{lead,join,solo}.md` |
+| Claude Code | SessionStart, UserPromptSubmit, PostToolUse, Stop, SessionEnd in `settings.json` | `claude mcp add --scope user inband -- inband shim` | `~/.claude/commands/{lead,join,solo}.md` |
+| Codex       | SessionStart, UserPromptSubmit, Stop in `hooks.json`       | `[mcp_servers.inband]` in `config.toml`, without approval prompts | none: the hook reads `$lead x` itself  |
+| OpenCode    | none: the plugin                                           | `~/.config/opencode/plugin/inband.js` (OpenCode 1) and `plugins/inband/` (OpenCode 2) | `~/.config/opencode/command/{lead,join,solo}.md` |
 
 What it keeps:
 
@@ -56,6 +63,8 @@ What it keeps:
 - Your hooks, MCP servers and commands: it replaces only the entries of
   InBand, v1 included, and leaves a file that is not its own.
 - Every JSON file it changes gets a `.bak` copy first.
+- `inband uninstall` gives back what was there before, and removes only the
+  directories that the install made.
 
 ## Mailboxes
 
@@ -117,20 +126,37 @@ OpenCode names the tools of the plugin `inband_send_message` and so on.
 
 | Client      | Method                                                              |
 | ----------- | ------------------------------------------------------------------- |
-| Claude Code | The shim pushes each new message into the session as a channel event |
+| Claude Code | The `Stop` hook waits for mail in the background, and wakes the idle session |
+| Claude Code with the channel | The shim pushes each new message into the session as a channel event |
 | Codex       | `codex queue --thread <session>`. The Codex CLI must support `queue` |
-| OpenCode    | `POST /session/<session>/prompt_async` to the session of the mailbox |
+| OpenCode 2  | The plugin waits for mail and wakes the session in its own process   |
+| OpenCode 1  | `POST /session/<session>/prompt_async` to the session of the mailbox |
 
-Claude Code loads the channel only when it starts with
-`--dangerously-load-development-channels server:inband`. The shim reads the
+Claude Code needs no flag: its `Stop` hook is `async` with `asyncRewake`, the
+official way to wake an idle session. The hook waits on the daemon and ends
+with code 2 when the session has new mail. Its text has only the number of
+messages and the mailbox; the session reads its mail with `get_messages`.
+
+- Only mail wakes a session, so only the lead and the workers of its team can.
+  A session in no team waits for nothing.
+- At most one wake in 30 s and 20 in an hour for a mailbox. Mail that stays
+  unread wakes nobody again. Mail that the session reads within 3 s, or waits
+  for with `wait_for_messages`, wakes nobody.
+- A wake is one turn of the model, with the cost of one turn.
+- The wait ends with the session: after `/clear`, `/solo`, the end or a crash
+  of Claude Code. A resumed session waits again after its first turn.
+- `claude -p` does not wait.
+
+With `--dangerously-load-development-channels server:inband`, the mail arrives
+as channel events, with its text, and the hook does not wait. The shim reads the
 session registry of its Claude Code process, so it follows the session after
 `/clear`. If it cannot verify the session, it pauses until it can. The channel
 event shows `from`, `from_role`, `to`, `reply_via` and `sent_at`.
 
-Codex and OpenCode wakes obey `debounceSeconds` and `maxWakesPerHour`. The wake
-prompt carries no message content. A failed wake leaves the mail unread.
-OpenCode must listen on the port of `wake.opencode.baseUrl`, for example with
-`opencode --port 14096`.
+Codex and OpenCode 1 wakes obey `debounceSeconds` and `maxWakesPerHour`. No wake
+carries message content. A failed wake leaves the mail unread. OpenCode 1 must
+listen on the port of `wake.opencode.baseUrl`, for example with
+`opencode --port 14096`. OpenCode 2 needs no port.
 
 ## Client machines
 
@@ -205,6 +231,7 @@ the session of every call, whatever the approval.
 | `POST /mcp`         | MCP Streamable HTTP, without MCP sessions                |
 | `GET /health`       | Liveness; the full status for the admin token            |
 | `GET /subscribe`    | Long poll of the shim, 300 s maximum                     |
+| `GET /wake`         | Long poll of a session that waits for its wake, without any message content |
 | `POST /presence`    | Online and offline state from the Claude Code hooks      |
 | `GET /claude/hook`  | Claude Code SessionStart (binds the mailbox) and PostToolUse |
 | `POST /codex/hook`  | Codex SessionStart and Stop                              |

@@ -94,6 +94,8 @@ Name: "{userprograms}\InBand"; Filename: "{app}\inband-window.exe"
 
 [Files]
 Source: "{#Window}"; DestDir: "{app}"; DestName: "inband-window.exe"; Flags: ignoreversion
+; The licence of the fonts in the window asks for it.
+Source: "..\..\setup\fonts\OFL.txt"; DestDir: "{app}"; DestName: "fonts-licence.txt"; Flags: ignoreversion
 Source: "{#Binary}"; DestDir: "{app}"; DestName: "inband.exe"; Flags: ignoreversion; BeforeInstall: KeepOldBinary
 
 [UninstallDelete]
