@@ -133,6 +133,25 @@ function sessionWaits(wake) {
   return { start, stop };
 }
 
+/** The most sessions that wait for their mail again when the plugin loads. */
+const RESUMED_SESSIONS = 20;
+
+/**
+ * Starts the waits of the last sessions of this location. After a restart of OpenCode, a session of a
+ * team must wake before its first use. The wait of a session in no team ends at once.
+ */
+async function resumeWaits(ctx, waits) {
+  try {
+    const directory = ctx.location.directory;
+    const page = await ctx.session.list({ directory, limit: RESUMED_SESSIONS });
+    for (const session of page.data) {
+      if (!session.parentID && session.location?.directory === directory) waits.start(session.id);
+    }
+  } catch (error) {
+    console.error(`[inband] no waits: ${error?.message ?? error}`);
+  }
+}
+
 /** Returns the JSON Schema of a tool without the `$schema` key of the dialect. */
 function plainSchema(schema) {
   const { $schema, ...rest } = schema ?? {};
@@ -182,6 +201,9 @@ async function setup(ctx) {
     event.prompt.text = await teamCommand(event.sessionID, match[1], match[2].trim());
     contexts.forget(event.sessionID);
   });
+
+  // Not awaited: OpenCode waits for the setup of its plugins.
+  resumeWaits(ctx, waits);
 
   return () => waits.stop();
 }

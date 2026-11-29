@@ -1414,6 +1414,54 @@ async fn a_session_that_does_not_need_the_wake_is_not_woken() {
     }
 }
 
+/// The answer of `wait_for_messages` has the mail: a wake comes only when it stays unread.
+#[tokio::test(start_paused = true)]
+async fn mail_that_a_wait_gave_wakes_nobody_for_a_moment() {
+    let bridge = bus();
+    let name = "claude-work-0002";
+    team(&bridge, "x", "claude-lead-0001", &[name]);
+    let (lead, work) = (me("claude-lead-0001"), me(name));
+    let send = |text| {
+        bridge.send(&lead, "claude-lead-0001", name, text).unwrap();
+    };
+    let (woken, given) = tokio::join!(bridge.wait_for_wake(&work, name, 20, 3), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (given, ()) = tokio::join!(bridge.wait_for_messages(&work, name, 30, true), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            send("task");
+        });
+        given.unwrap().len()
+    });
+    assert_eq!((woken.unwrap(), given), (WakeWait::Timeout, 1));
+    // New mail wakes, and counts alone: the session has the other one.
+    send("more");
+    let woken = bridge.wait_for_wake(&work, name, 20, 3).await.unwrap();
+    assert!(
+        matches!(woken, WakeWait::Wake { unread: 1, .. }),
+        "{woken:?}"
+    );
+    let WakeWait::Wake { last, .. } = woken else {
+        unreachable!()
+    };
+    bridge.wake_delivered(&work, name, last).unwrap();
+
+    // The answer was lost: the wake comes later.
+    bridge.fetch_unread(&work, name).unwrap();
+    lock(&bridge.db).execute("DELETE FROM wakes", []).unwrap();
+    send("lost");
+    bridge
+        .wait_for_messages(&work, name, 5, true)
+        .await
+        .unwrap();
+    let start = tokio::time::Instant::now();
+    let woken = bridge.wait_for_wake(&work, name, 100, 3).await.unwrap();
+    assert!(
+        matches!(woken, WakeWait::Wake { unread: 1, .. }),
+        "{woken:?}"
+    );
+    assert!(start.elapsed() >= Duration::from_secs(59));
+}
+
 /// A session with the channel has more time to read its mail.
 #[tokio::test(start_paused = true)]
 async fn the_time_to_settle_is_chosen_by_the_session() {

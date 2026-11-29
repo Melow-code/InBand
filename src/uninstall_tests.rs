@@ -567,6 +567,7 @@ fn hooks_of_other_programs_are_not_ours() {
         "'/home/u/.local/bin/inband' hook claude",
         "\"C:/Users/H D/Programs/inband/inband.exe\" hook claude",
         "/opt/homebrew/bin/inband hook claude",
+        "/opt/homebrew/bin/inband hook claude-wait",
         "C:/\"Users/H D/Programs/inband/inband.exe\" hook claude",
     ] {
         assert!(is_our_hook(ours, "claude", &[]), "{ours}");
@@ -576,6 +577,7 @@ fn hooks_of_other_programs_are_not_ours() {
         "'/home/u/.local/bin/inband-app' hook claude",
         "mytool hook claude",
         "echo inband hook claude",
+        "mytool hook claude-wait",
         "C:/\"Users/H D/x.exe\" \"/inband.exe\" hook claude",
         "~/.claude/hooks/inband-name.sh",
     ] {

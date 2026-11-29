@@ -35,6 +35,8 @@ const MAX_PENDING_SUBSCRIPTIONS_PER_TARGET: usize = 8;
 const MAX_WAIT_SECONDS: u64 = 50;
 const MAX_LONG_WAIT_SECONDS: u64 = 1800;
 const MAX_SUBSCRIBE_SECONDS: u64 = 300;
+/// How long the mail that `wait_for_messages` gave to a session wakes it not.
+const GIVEN: Duration = Duration::from_secs(60);
 /// The limits of the wakes that a session waits for, the same as in the example configuration.
 const SELF_WAKE: WakeLimits = WakeLimits {
     debounce_seconds: 30,
@@ -315,6 +317,8 @@ pub struct Bridge {
     retries: Mutex<HashMap<String, RetryState>>,
     /// The session that waits for its wake, for each mailbox: the id of its wait.
     wakers: Mutex<HashMap<String, u64>>,
+    /// The newest message that `wait_for_messages` gave to each mailbox, and when.
+    given: Mutex<HashMap<String, (i64, tokio::time::Instant)>>,
     /// The source of the ids of the long polls and of the wake generations.
     next_id: AtomicU64,
     started_at: String,
@@ -434,6 +438,7 @@ impl Bridge {
             send_times: Mutex::default(),
             retries: Mutex::default(),
             wakers: Mutex::default(),
+            given: Mutex::default(),
             next_id: AtomicU64::new(1),
             started_at: iso_now(),
         })
@@ -1275,6 +1280,7 @@ impl Bridge {
         let mut events = self.events.subscribe();
         let immediate = self.unread_of(&recipient)?;
         if !immediate.is_empty() {
+            self.keep_given(&recipient, &immediate);
             return Ok(immediate);
         }
         let _guard = {
@@ -1296,7 +1302,17 @@ impl Bridge {
                 _ => break,
             }
         }
-        self.unread_of(&recipient)
+        let messages = self.unread_of(&recipient)?;
+        self.keep_given(&recipient, &messages);
+        Ok(messages)
+    }
+
+    /// The session has this mail in the answer of its wait: it needs no wake for it, unless the mail
+    /// stays unread.
+    fn keep_given(&self, mailbox: &str, messages: &[MessageRow]) {
+        if let Some(last) = messages.last() {
+            lock(&self.given).insert(mailbox.to_owned(), (last.id, tokio::time::Instant::now()));
+        }
     }
 
     /// Long poll for one mailbox: the shim of the session uses it.
@@ -1462,14 +1478,14 @@ impl Bridge {
                 }
                 if self.unread_after_wake(&mailbox)?.is_empty() {
                     check = false;
-                } else if self.can_wake(&mailbox)? {
+                } else if !self.unread_not_given(&mailbox)?.is_empty() && self.can_wake(&mailbox)? {
                     for _ in 0..settle {
                         tokio::time::sleep(WAKER_TICK).await;
                         if replaced() {
                             return Ok(WakeWait::Replaced);
                         }
                     }
-                    let unread = self.unread_after_wake(&mailbox)?;
+                    let unread = self.unread_not_given(&mailbox)?;
                     if self.role_of(&mailbox)? != Role::Solo
                         && self.can_wake(&mailbox)?
                         && let Some(last) = unread.last()
@@ -1552,6 +1568,18 @@ impl Bridge {
         let woken = self.woken(mailbox)?;
         let mut unread = self.unread_of(mailbox)?;
         unread.retain(|message| message.id > woken);
+        Ok(unread)
+    }
+
+    /// The same, without the mail that `wait_for_messages` gave to the session a moment ago.
+    fn unread_not_given(&self, mailbox: &str) -> Result<Vec<MessageRow>, BridgeError> {
+        let mut unread = self.unread_after_wake(mailbox)?;
+        let given = lock(&self.given).get(mailbox).copied();
+        if let Some((last, at)) = given
+            && at.elapsed() < GIVEN
+        {
+            unread.retain(|message| message.id > last);
+        }
         Ok(unread)
     }
 

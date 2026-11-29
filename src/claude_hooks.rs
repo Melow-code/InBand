@@ -81,32 +81,37 @@ impl Form {
     /// The events, and the hook that the installer writes for each.
     pub(crate) fn events(self, binary: &Path) -> Vec<(&'static str, Value)> {
         let mut events = vec![
-            ("SessionStart", self.hook(binary, 10)),
-            ("UserPromptSubmit", self.hook(binary, 10)),
-            ("PostToolUse", self.hook(binary, 5)),
+            ("SessionStart", self.hook(binary, "claude", 10)),
+            ("UserPromptSubmit", self.hook(binary, "claude", 10)),
+            ("PostToolUse", self.hook(binary, "claude", 5)),
         ];
         if self.waits {
-            // It runs in the background, see `waiter`. It has no argument of its own: an older
-            // InBand would end with code 2 on it, which wakes the session again and again.
-            let mut wait = self.hook(binary, WAIT_TIMEOUT);
-            wait["async"] = json!(true);
-            wait["asyncRewake"] = json!(true);
-            events.push(("Stop", wait));
+            // They run in the background, see `waiter`. The one of `Stop` has no argument of its own:
+            // an older InBand would end with code 2 on it, which wakes the session again and again.
+            let wait = |client: &str| {
+                let mut wait = self.hook(binary, client, WAIT_TIMEOUT);
+                wait["async"] = json!(true);
+                wait["asyncRewake"] = json!(true);
+                wait
+            };
+            events.push(("Stop", wait("claude")));
+            // A resumed session waits before its first turn. Claude Code runs it once.
+            events.push(("SessionStart", wait("claude-wait")));
         }
-        events.push(("SessionEnd", self.hook(binary, 5)));
+        events.push(("SessionEnd", self.hook(binary, "claude", 5)));
         events
     }
 
-    fn hook(self, binary: &Path, timeout: u64) -> Value {
+    fn hook(self, binary: &Path, client: &str, timeout: u64) -> Value {
         let mut hook = json!({ "type": "command" });
         match self.command {
             Command::Quoted => {
-                hook["command"] = json!(format!("{} hook claude", platform::shell_quote(binary)));
+                hook["command"] = json!(format!("{} hook {client}", platform::shell_quote(binary)));
             }
-            Command::Plain => hook["command"] = json!(format!("{} hook claude", slashes(binary))),
+            Command::Plain => hook["command"] = json!(format!("{} hook {client}", slashes(binary))),
             Command::Exec => {
                 hook["command"] = json!(slashes(binary));
-                hook["args"] = json!(["hook", "claude"]);
+                hook["args"] = json!(["hook", client]);
             }
         }
         hook["timeout"] = json!(timeout);
@@ -157,13 +162,17 @@ mod tests {
     fn a_hook_on_windows_needs_no_shell_quotes() {
         let path = r"C:\Users\Zoé\inband.exe";
         for version in [None, Some("2.1.0"), Some("2.1.332")] {
-            let hook = form(path, version, false).unwrap().hook(Path::new(path), 1);
+            let hook = form(path, version, false)
+                .unwrap()
+                .hook(Path::new(path), "claude", 1);
             assert_eq!(hook["command"], "C:/Users/Zoé/inband.exe hook claude");
             assert!(hook.get("args").is_none());
         }
         let path = r"C:\Users\A B\inband.exe";
         for version in [None, Some("2.1.139"), Some("2.1.332")] {
-            let hook = form(path, version, false).unwrap().hook(Path::new(path), 1);
+            let hook = form(path, version, false)
+                .unwrap()
+                .hook(Path::new(path), "claude", 1);
             assert_eq!(hook["command"], "C:/Users/A B/inband.exe");
             assert_eq!(hook["args"], json!(["hook", "claude"]));
         }
@@ -201,6 +210,11 @@ mod tests {
             let form = Form::choose(path, &client).unwrap();
             let stop = form.events(path).iter().any(|(event, _)| *event == "Stop");
             assert_eq!((form.waits, stop), (waits, waits), "{version:?}");
+            let start = form.events(path);
+            let start = start.iter().filter(|(event, hook)| {
+                *event == "SessionStart" && hook["asyncRewake"] == json!(true)
+            });
+            assert_eq!(start.count(), usize::from(waits), "{version:?}");
         }
     }
 }

@@ -37,6 +37,8 @@ struct Cli {
 #[derive(Clone, Copy, ValueEnum)]
 enum HookClient {
     Claude,
+    /// Waits for mail, at the start of a Claude Code session.
+    ClaudeWait,
     Codex,
 }
 
@@ -158,17 +160,18 @@ fn env() -> EnvMap {
 async fn hook(client: HookClient) -> Result<ExitCode, String> {
     let payload: Value = serde_json::from_str(&read_stdin()?)
         .map_err(|error| format!("the hook input is not JSON: {error}"))?;
-    if matches!(client, HookClient::Claude) && payload["hook_event_name"] == "Stop" {
+    let is_stop = payload["hook_event_name"] == "Stop";
+    if matches!(client, HookClient::ClaudeWait) || matches!(client, HookClient::Claude) && is_stop {
         return claude_wait(&payload).await;
     }
     let (id, empty) = match client {
-        HookClient::Claude => ("claude", ""),
+        HookClient::Claude | HookClient::ClaudeWait => ("claude", ""),
         HookClient::Codex => ("codex", "{}"),
     };
     let files = ClientDirs::from_env(&env());
     let output = match Client::from_env(id, env()) {
         Ok(daemon) => match client {
-            HookClient::Claude => {
+            HookClient::Claude | HookClient::ClaudeWait => {
                 hooks::claude_hook(
                     &daemon,
                     &payload,
@@ -198,7 +201,7 @@ async fn hook(client: HookClient) -> Result<ExitCode, String> {
 async fn claude_wait(payload: &Value) -> Result<ExitCode, String> {
     let env = env();
     let session = payload["session_id"].as_str().unwrap_or_default();
-    let Some(process) = ClaudeProcess::find(&env, session) else {
+    let Some(process) = ClaudeProcess::find_soon(&env, session).await else {
         return Ok(ExitCode::SUCCESS);
     };
     let settle = if process.has_channel() {

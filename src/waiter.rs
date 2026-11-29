@@ -1,6 +1,7 @@
 //! The wait of a session for its wake.
 //!
-//! Claude Code runs its `Stop` hook in the background (a hook with `asyncRewake`), and
+//! Claude Code runs its `Stop` hook, and one at the start of a session, in the background (hooks with
+//! `asyncRewake`), and
 //! the `OpenCode` plugin runs `inband opencode wait`. Both wait on the daemon, which decides when the
 //! session wakes, and give a text without any content of the mail: the session reads its mail with
 //! its usual tool.
@@ -22,6 +23,9 @@ const RETRY: Duration = Duration::from_secs(20);
 const ALIVE_CHECK: Duration = Duration::from_secs(5);
 /// Claude Code stops the hook after 24 hours: it ends itself before.
 const LONGEST: Duration = Duration::from_hours(23);
+
+const FIND_TRIES: u32 = 20;
+const FIND_PAUSE: Duration = Duration::from_millis(500);
 
 /// The time that a session has to read its mail itself, before a wake.
 pub const SETTLE_SECONDS: u64 = 3;
@@ -123,6 +127,18 @@ impl ClaudeProcess {
             .flatten()
             .filter_map(|entry| Self::read(&entry.path()))
             .find(|process| process.session == session && process.is_alive())
+    }
+
+    /// Finds the process as [`ClaudeProcess::find`], also when Claude Code starts now and writes its
+    /// file a moment later.
+    pub async fn find_soon(env: &EnvMap, session: &str) -> Option<Self> {
+        for _ in 0..FIND_TRIES {
+            if let Some(process) = Self::find(env, session) {
+                return Some(process);
+            }
+            tokio::time::sleep(FIND_PAUSE).await;
+        }
+        None
     }
 
     fn read(file: &Path) -> Option<Self> {
