@@ -174,20 +174,26 @@ fn append(text: &str, binary: &Path) -> String {
 }
 
 /// Changes the text through its document. `None` when the parser would not write the rest of the
-/// text back byte for byte. The lines that do not change keep their line ends, and a byte order mark
-/// stays.
+/// text back byte for byte. The lines that do not change keep their line ends, a byte order mark
+/// stays, and so does a missing line end at the end.
 fn edit(text: &str, change: impl FnOnce(&mut DocumentMut) -> bool) -> Option<String> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mark = &text[..text.len() - body.len()];
-    let lines = body.replace("\r\n", "\n");
+    let mut lines = body.replace("\r\n", "\n");
+    // The parser always writes the last line end.
+    let without_end = !lines.is_empty() && !lines.ends_with('\n');
+    if without_end {
+        lines.push('\n');
+    }
     let mut document: DocumentMut = lines.parse().ok()?;
     if document.to_string() != lines || !change(&mut document) {
         return None;
     }
-    Some(format!(
-        "{mark}{}",
-        with_line_ends(body, &document.to_string())
-    ))
+    let mut result = document.to_string();
+    if without_end && result.ends_with('\n') {
+        result.pop();
+    }
+    Some(format!("{mark}{}", with_line_ends(body, &result)))
 }
 
 /// Gives each line of `new` the line end that it has in `old`, where it is the same line at the start

@@ -177,3 +177,34 @@ fn a_mark_and_mixed_line_ends_stay() {
         assert_eq!(added.starts_with(mark), text.starts_with(mark));
     }
 }
+
+/// A file without a line end at its end stays so, with our server at another path, with the servers in
+/// an inline table, and with both line ends.
+#[test]
+fn a_missing_last_line_end_stays_missing() {
+    let table = "[mcp_servers.inband]\ncommand = \"/old/inband\"\nargs = [\"shim\", \"--codex\"]\n\n[z]\na = 1";
+    let inline = "mcp_servers = { o = { command = \"o\" } }\n[z]\na = 1";
+    for text in [
+        table.to_owned(),
+        inline.to_owned(),
+        table.replace('\n', "\r\n"),
+        inline.replace('\n', "\r\n"),
+        format!("\u{feff}{table}"),
+    ] {
+        let (added, removed) = round(&text);
+        assert!(
+            !added.contains(OLD) && added.ends_with("a = 1"),
+            "{added:?}"
+        );
+        assert!(removed.ends_with("[z]\na = 1") || removed.ends_with("[z]\r\na = 1"));
+        assert_eq!(
+            rest(&parse(&removed).unwrap()),
+            rest(&parse(&text).unwrap())
+        );
+    }
+    // Our table is the last.
+    let (added, _) = round(
+        "a = 1\n[mcp_servers.inband]\nargs = [\"shim\", \"--codex\"]\ncommand = \"/old/inband\"",
+    );
+    assert!(!added.contains(OLD));
+}
