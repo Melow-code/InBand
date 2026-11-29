@@ -149,21 +149,40 @@ type Place = Rc<Cell<Option<(Area, f64)>>>;
 /// Keeps the window inside the work area of its screen, also when the scale or the screen changes.
 fn keep_in_place(window: &SetupWindow) {
     let place: Place = Rc::default();
-    put(window, &place);
+    // As soon as there is a window of the system.
+    let (weak, first) = (window.as_weak(), Rc::clone(&place));
+    let put_first = slint::spawn_local(async move {
+        if let Some(window) = weak.upgrade()
+            && window.window().winit_window().await.is_ok()
+        {
+            put(&window, &first);
+        }
+    });
+    if put_first.is_err() {
+        // There is no event loop: an event puts it.
+        put(window, &place);
+    }
     let timer = Rc::new(slint::Timer::default());
     let weak = window.as_weak();
     window.window().on_winit_window_event(move |_, event| {
         use slint::winit_030::winit::event::WindowEvent;
-        if matches!(
-            event,
-            WindowEvent::Moved(_)
-                | WindowEvent::Resized(_)
-                | WindowEvent::ScaleFactorChanged { .. }
-                | WindowEvent::Focused(true)
-        ) {
+        if place.get().is_none()
+            || matches!(
+                event,
+                WindowEvent::Moved(_)
+                    | WindowEvent::Resized(_)
+                    | WindowEvent::ScaleFactorChanged { .. }
+                    | WindowEvent::Focused(true)
+            )
+        {
             // After the move of the user ended, and not inside the event.
+            let delay = if place.get().is_some() {
+                SETTLE
+            } else {
+                Duration::ZERO
+            };
             let (weak, place) = (weak.clone(), Rc::clone(&place));
-            timer.start(slint::TimerMode::SingleShot, SETTLE, move || {
+            timer.start(slint::TimerMode::SingleShot, delay, move || {
                 if let Some(window) = weak.upgrade() {
                     put(&window, &place);
                 }

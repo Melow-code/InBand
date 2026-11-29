@@ -336,7 +336,7 @@ component Button {
         accessible-role: none;
     }
     if !primary: Rectangle {
-        x: label.x; y: parent.height / 2 + (12 * Fit.u); width: label.width; height: (1 * Fit.u);
+        x: label.x; y: parent.height / 2 + (12 * Fit.u); width: label.width; height: max(1px, 1 * Fit.u);
         background: on-pink ? white : Colors.soft;
     }
     touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
@@ -453,9 +453,10 @@ export component SetupWindow inherits Window {
         }
     }
 
-    // The switch: the pink takes the whole window.
+    // The switch: the pink takes the whole window. It goes a little under the panel: at a zoom, the
+    // edges of the two are between the pixels.
     if flood > 0: Rectangle {
-        x: 0; y: 0; width: (360 * Fit.u); height: (540 * Fit.u); clip: true;
+        x: 0; y: 0; width: (364 * Fit.u); height: (540 * Fit.u); clip: true;
         Rectangle {
             property <length> size: (1400 * Fit.u) * flood;
             x: (430 * Fit.u) - size / 2; y: (300 * Fit.u) - size / 2; width: size; height: size; border-radius: size / 2;
