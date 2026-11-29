@@ -160,10 +160,10 @@ fn every_text_fits_in_its_place() {
     for language in [Language::French, Language::English] {
         for model in models() {
             let shown = texts(language, &model);
-            if !seen.insert((format!("{shown:?}"), model.phase == Phase::Done)) {
+            if !seen.insert((format!("{shown:?}"), model.has_won())) {
                 continue;
             }
-            let in_card = model.phase == Phase::Done;
+            let in_card = model.has_won();
             let width = if in_card { CARD } else { COLUMN };
             let mut heights = vec![TITLE.height(&shown.title, COLUMN)];
             heights.push(BODY.height(&shown.body, COLUMN));
@@ -259,14 +259,111 @@ fn the_language_of_windows_is_followed() {
 
 #[test]
 fn a_start_as_administrator_gets_one_sentence_and_no_way_on() {
-    let mut model = Model::new(true);
-    model.phase = Phase::Refused;
-    for language in [Language::French, Language::English] {
-        let texts = texts(language, &model);
-        assert_eq!(texts.body.matches('.').count(), 1);
-        assert!(texts.body.contains("InBand-Setup") && !texts.primary.is_empty());
-        assert_eq!((texts.secondary.as_str(), texts.details.as_str()), ("", ""));
+    for has_engine in [true, false] {
+        let mut model = Model::new(has_engine);
+        model.phase = Phase::Refused;
+        for language in [Language::French, Language::English] {
+            let texts = texts(language, &model);
+            assert_eq!(texts.body.matches('.').count(), 1);
+            // The window of an installed InBand is not the setup.
+            assert_eq!(texts.body.contains("InBand-Setup"), has_engine);
+            assert_ne!(texts.primary, "");
+            assert_eq!((texts.secondary.as_str(), texts.details.as_str()), ("", ""));
+        }
     }
+}
+
+/// The title of the end and the pink are for what is connected now.
+#[test]
+fn the_end_says_no_more_than_what_is_true() {
+    use crate::model::Plug::{Absent, Confirm, Off, Ready};
+    for (plugs, reopen, french, won) in [
+        ([Ready, Ready, Ready], false, "Ils se parlent.", true),
+        ([Ready, Off, Ready], false, "Ils se parlent.", true),
+        ([Ready, Ready, Ready], true, "C’est branché.", true),
+        ([Ready, Confirm, Ready], false, "C’est branché.", true),
+        ([Ready, Absent, Absent], false, "C’est branché.", true),
+        ([Ready, Off, Absent], false, "C’est branché.", true),
+        ([Absent, Off, Absent], false, "Installé.", false),
+        ([Absent; 3], false, "Installé.", false),
+    ] {
+        let mut model = Model::new(true);
+        model.phase = Phase::Done;
+        for (agent, plug) in model.agents.iter_mut().zip(plugs) {
+            agent.plug = plug;
+            agent.reopen = reopen;
+        }
+        assert_eq!(texts(Language::French, &model).title, french, "{plugs:?}");
+        assert_eq!(model.has_won(), won, "{plugs:?}");
+    }
+}
+
+/// More than one agent in a row: no text in it speaks of one.
+#[test]
+fn a_row_of_more_agents_has_a_plural() {
+    use crate::model::Plug::{Confirm, Failed, Off, Ready};
+    for plug in [Ready, Confirm, Off, Failed] {
+        for reopen in [false, true] {
+            let mut model = Model::new(true);
+            model.phase = Phase::Done;
+            for agent in &mut model.agents {
+                agent.plug = plug;
+                agent.reopen = reopen;
+            }
+            for (language, single) in [
+                (
+                    Language::French,
+                    vec![" il ", "-le ", "-le,", "-le.", " son ", "branché "],
+                ),
+                (Language::English, vec![" it ", " it:", " it."]),
+            ] {
+                let rows = texts(language, &model).rows;
+                assert_eq!(rows.len(), 1);
+                let text = format!(" {} ", rows[0].1);
+                // "il reste désactivé" is InBand.
+                let text = text
+                    .replace(": il reste désactivé", "")
+                    .replace(": it stays off", "");
+                for word in single {
+                    assert!(!text.contains(word), "{word:?} in {text:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The title of a failure says what is connected, and the row has the name.
+#[test]
+fn the_title_of_a_failure_says_what_is_connected() {
+    let mut model = Model::new(true);
+    model.phase = Phase::Failed(Failure::Agent);
+    for agent in &mut model.agents {
+        agent.plug = Plug::Ready;
+    }
+    model.agents[1].plug = Plug::Failed;
+    let english = texts(Language::English, &model);
+    assert_eq!(english.title, "Not all connected.");
+    assert!(
+        english
+            .rows
+            .iter()
+            .any(|(name, text)| name == "Codex" && text == "Not connected: see the details.")
+    );
+    assert_eq!(texts(Language::French, &model).title, "Pas tous branchés.");
+    model.agents[0].plug = Plug::Absent;
+    model.agents[2].plug = Plug::Failed;
+    assert_eq!(texts(Language::English, &model).title, "Not connected.");
+    model.agents[2].plug = Plug::Ready;
+    // An uninstall of an agent that is off does not call it ready.
+    let agent = &model.agents[2];
+    assert_eq!(
+        label(Language::English, Phase::UninstallAsk, agent),
+        "OpenCode, on this PC"
+    );
+    assert_eq!(
+        label(Language::English, Phase::Done, agent),
+        "OpenCode, ready"
+    );
 }
 
 #[test]

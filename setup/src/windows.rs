@@ -41,6 +41,24 @@ pub fn work_area(monitor: isize) -> Option<crate::fit::Area> {
     })
 }
 
+/// Returns `true` while the user holds a button of the mouse. Windows swaps the buttons for some users:
+/// either counts.
+#[cfg(windows)]
+#[must_use]
+pub fn is_mouse_held() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+    };
+    // SAFETY: it takes a number and no pointer. The sign is "now down".
+    unsafe { GetAsyncKeyState(VK_LBUTTON.into()) < 0 || GetAsyncKeyState(VK_RBUTTON.into()) < 0 }
+}
+
+#[cfg(not(windows))]
+#[must_use]
+pub fn is_mouse_held() -> bool {
+    false
+}
+
 /// How the rights of this process came. Windows numbers the kinds.
 const ELEVATION_FULL: i32 = 2;
 

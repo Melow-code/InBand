@@ -39,6 +39,33 @@ pub fn zoom(work: Area, scale: f64) -> f64 {
         .clamp(SMALLEST, 1.0)
 }
 
+/// What to do with the window after it moved, or after its screen or scale changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// It is as it must be, or the user put it there.
+    Stay,
+    /// The user holds it with the mouse: look again later. Nothing is decided before.
+    Wait,
+    /// Its size is for another screen or scale. With `true`, it also goes to the middle.
+    Fit(bool),
+}
+
+/// Returns the next step. `placed` is the work area and the scale that the window was fitted to, and
+/// `here` where it is now, at its new size.
+#[must_use]
+pub fn next(placed: Option<(Area, f64)>, now: (Area, f64), here: Option<Area>, held: bool) -> Step {
+    if placed == Some(now) {
+        return Step::Stay;
+    }
+    if placed.is_none() {
+        return Step::Fit(true);
+    }
+    if held {
+        return Step::Wait;
+    }
+    Step::Fit(!here.is_some_and(|here| now.0.contains(&here)))
+}
+
 /// The window in the middle of the work area.
 #[must_use]
 pub fn centered(work: Area, scale: f64) -> Area {
@@ -127,6 +154,42 @@ mod tests {
         assert_eq!((window.x, window.y), (-1920 + 422, 48 + 178));
         assert!(area.contains(&window));
         assert!(!work(1920, 1080).contains(&window));
+    }
+
+    #[test]
+    fn a_window_that_the_user_holds_is_not_moved() {
+        let (one, other) = (work(1920, 1032), work(1280, 680));
+        let inside = Area {
+            x: 10,
+            y: 10,
+            width: 860,
+            height: 540,
+        };
+        let outside = Area { x: 900, ..inside };
+        // The first time, whatever the mouse does.
+        assert_eq!(next(None, (one, 1.0), None, true), Step::Fit(true));
+        assert_eq!(
+            next(Some((one, 1.0)), (one, 1.0), Some(outside), false),
+            Step::Stay
+        );
+        // On another screen, still held: the place of before is kept, so that the end of the drag
+        // decides.
+        assert_eq!(
+            next(Some((one, 1.0)), (other, 1.0), Some(outside), true),
+            Step::Wait
+        );
+        assert_eq!(
+            next(Some((one, 1.0)), (other, 1.0), Some(outside), false),
+            Step::Fit(true)
+        );
+        assert_eq!(
+            next(Some((one, 1.0)), (other, 1.0), Some(inside), false),
+            Step::Fit(false)
+        );
+        assert_eq!(
+            next(Some((one, 1.0)), (one, 1.5), None, false),
+            Step::Fit(true)
+        );
     }
 
     #[test]

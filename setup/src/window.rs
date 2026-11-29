@@ -11,7 +11,7 @@ use slint::winit_030::WinitWindowAccessor as _;
 use slint::{ComponentHandle as _, ModelRc, SharedString, VecModel};
 
 use crate::engine::{self, Logs, Message};
-use crate::fit::{self, Area};
+use crate::fit::{self, Area, Step};
 use crate::model::{Model, Phase, Plug};
 use crate::texts::{self, Language};
 
@@ -78,7 +78,12 @@ fn open(
         .renderer_name("software".to_owned())
         .select()?;
     let window = SetupWindow::new()?;
-    let mut model = Model::new(installed.is_none());
+    // The refused start has no directory: what it carries tells which program it is.
+    let mut model = Model::new(if refused {
+        engine::is_embedded()
+    } else {
+        installed.is_none()
+    });
     let system = system_language();
     if uninstall {
         model.set_found(&engine::found());
@@ -175,7 +180,7 @@ fn keep_in_place(window: &SetupWindow) {
                     | WindowEvent::Focused(true)
             )
         {
-            // After the move of the user ended, and not inside the event.
+            // Not inside the event.
             let delay = if place.get().is_some() {
                 SETTLE
             } else {
@@ -183,40 +188,52 @@ fn keep_in_place(window: &SetupWindow) {
             };
             let (weak, place) = (weak.clone(), Rc::clone(&place));
             timer.start(slint::TimerMode::SingleShot, delay, move || {
-                if let Some(window) = weak.upgrade() {
-                    put(&window, &place);
-                }
+                settle(&weak, &place);
             });
         }
         slint::winit_030::EventResult::Propagate
     });
 }
 
+/// Puts the window, or looks again later while the user holds it.
+fn settle(weak: &slint::Weak<SetupWindow>, place: &Place) {
+    let Some(window) = weak.upgrade() else {
+        return;
+    };
+    if put(&window, place) == Some(Step::Wait) {
+        let (weak, place) = (weak.clone(), Rc::clone(place));
+        slint::Timer::single_shot(SETTLE, move || settle(&weak, &place));
+    }
+}
+
 /// Gives the window its size for the screen, and puts it in the middle when it is not inside. A
 /// window that the user moved on the same screen stays where it is.
-fn put(window: &SetupWindow, place: &Place) {
+fn put(window: &SetupWindow, place: &Place) -> Option<Step> {
     let scale = f64::from(window.window().scale_factor());
-    let moved = window.window().with_winit_window(|winit| {
-        let work = winit.current_monitor().map(|monitor| work_area(&monitor))?;
-        if place.get() == Some((work, scale)) {
-            return None;
-        }
-        let first = place.replace(Some((work, scale))).is_none();
+    let (step, work) = window.window().with_winit_window(|winit| {
+        let work = work_area(&winit.current_monitor()?);
         let target = fit::centered(work, scale);
         let here = winit.outer_position().ok().map(|position| Area {
             x: position.x,
             y: position.y,
             ..target
         });
-        if first || !here.is_some_and(|here| work.contains(&here)) {
-            let position = slint::winit_030::winit::dpi::PhysicalPosition::new(target.x, target.y);
-            winit.set_outer_position(position);
+        let held = crate::windows::is_mouse_held();
+        let step = fit::next(place.get(), (work, scale), here, held);
+        if let Step::Fit(center) = step {
+            place.set(Some((work, scale)));
+            if center {
+                let position =
+                    slint::winit_030::winit::dpi::PhysicalPosition::new(target.x, target.y);
+                winit.set_outer_position(position);
+            }
         }
-        Some(work)
-    });
-    if let Some(Some(work)) = moved {
+        Some((step, work))
+    })??;
+    if matches!(step, Step::Fit(_)) {
         set_zoom(window, fit::zoom(work, scale));
     }
+    Some(step)
 }
 
 #[allow(clippy::cast_possible_truncation, reason = "a number from 0.4 to 1")]
@@ -458,7 +475,7 @@ fn show(app: &App, window: &SetupWindow) {
         .map(|(agent, [first, second])| ui::Agent {
             name: agent.name.into(),
             plug: plug(agent.plug),
-            label: texts::label(language, agent).into(),
+            label: texts::label(language, model.phase, agent).into(),
             meet_x: first.0,
             meet_y: first.1,
             other_x: second.0,
@@ -477,7 +494,7 @@ fn show(app: &App, window: &SetupWindow) {
     window.set_rows(ModelRc::new(VecModel::from(rows)));
     window.set_open(model.is_open());
     window.set_running(matches!(model.phase, Phase::Running | Phase::Uninstalling));
-    window.set_won(model.phase == Phase::Done);
+    window.set_won(model.has_won());
     let links = model.links();
     window.set_link_1_on(!links.is_empty() && model.phase == Phase::Done);
     window.set_link_2_on(links.len() > 1 && model.phase == Phase::Done);

@@ -217,6 +217,12 @@ impl Model {
         }
     }
 
+    /// The end with something connected.
+    #[must_use]
+    pub fn has_won(&self) -> bool {
+        self.phase == Phase::Done && self.agents.iter().any(Agent::is_connected)
+    }
+
     /// The line is open: the cords go from agent to agent.
     #[must_use]
     pub fn is_open(&self) -> bool {
