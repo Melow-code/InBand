@@ -341,9 +341,7 @@ pub fn install_into(
         report.port = Some(write_config(&data, runner, &options.env, report)?);
     }
 
-    let updated = state["version"]
-        .as_str()
-        .is_some_and(|version| version != env!("CARGO_PKG_VERSION"));
+    let updated = record::is_other_version(&state);
     let setup = Setup {
         home,
         env: &options.env,
@@ -372,9 +370,7 @@ pub fn install_into(
             "The agents here expect the daemon on 127.0.0.1:{DEFAULT_PORT}. Forward it from the daemon host, for example: ssh -N -R 127.0.0.1:{DEFAULT_PORT}:127.0.0.1:{DEFAULT_PORT} <this machine>"
         ));
     }
-    let mut state = crate::service::read_state(&data)?;
-    state["version"] = json!(env!("CARGO_PKG_VERSION"));
-    crate::service::write_state(&data, &state)
+    record::set_version(&data)
 }
 
 /// The data directory: `$INBAND_HOME`, else the default of this system.

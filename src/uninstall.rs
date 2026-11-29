@@ -119,7 +119,7 @@ pub fn uninstall(options: &UninstallOptions, runner: &dyn Runner) -> Report {
     if report.failures.is_empty() {
         let result = forget_binary(&data)
             .and_then(|()| record::remove_dirs(&data))
-            .and_then(|()| record::forget_recorded(&data));
+            .and_then(|()| record::forget_install(&data));
         check(result, &mut report);
     }
 

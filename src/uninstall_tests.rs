@@ -224,7 +224,9 @@ fn each_system_undoes_its_service() {
             home.data().join("tokens.env").exists(),
             "no purge, the data stays"
         );
-        assert!(report.lines.join("\n").contains("--purge"));
+        let lines = report.lines.join("\n");
+        // The command is gone: the user cannot run it again.
+        assert!(!lines.contains("--purge") && lines.contains("Delete this directory"));
         assert!(!home.data().join(STATE_FILE).exists(), "nothing to undo");
         ok(&home.uninstall(true, &runner));
         assert!(!home.data().exists());
@@ -700,4 +702,62 @@ fn the_copy_of_a_v1_opencode_config_stays_and_the_record_goes() {
     ok(&report);
     assert_eq!(home.read(".config/opencode/opencode.json.bak"), v1);
     assert!(!home.data().join(STATE_FILE).exists(), "nothing to undo");
+}
+
+/// The command files of an older InBand, from before the install, and the directories of the user
+/// stay.
+#[test]
+fn what_was_there_before_the_install_stays() {
+    let home = Home::new("before", Manager::Systemd);
+    home.write("inband-build", "binary");
+    let current = ClientDirs::new(&home.dir, &home.env())
+        .managed_files()
+        .into_iter()
+        .find(|file| file.path.ends_with(".claude/commands/join.md"))
+        .unwrap();
+    let older = format!("---\nold: true\n{}", current.text);
+    home.write(".claude/commands/lead.md", &older.replace("/join", "/lead"));
+    home.write(".claude/commands/join.md", &current.text);
+    std::fs::create_dir_all(home.path(".config/opencode/plugin")).unwrap();
+    let before = home.files();
+    for _ in 0..2 {
+        home.install();
+        home.install();
+        assert_ne!(home.read(".claude/commands/lead.md"), older);
+        ok(&home.uninstall(false, &runner()));
+        assert_eq!(
+            home.read(".claude/commands/lead.md"),
+            older.replace("/join", "/lead")
+        );
+        assert_eq!(home.read(".claude/commands/join.md"), current.text);
+        assert!(!home.path(".claude/commands/solo.md").exists());
+        assert!(
+            home.path(".config/opencode/plugin").is_dir(),
+            "not made by InBand"
+        );
+        assert!(!home.path(".config/opencode/command").exists());
+        assert!(!home.path(".config/opencode/plugins").exists());
+    }
+    ok(&home.uninstall(true, &runner()));
+    assert_eq!(home.files(), before);
+}
+
+/// 2.1.0 recorded no command files: they are its own.
+#[test]
+fn the_files_of_2_1_0_go() {
+    let home = Home::new("from-2-1-0", Manager::Systemd);
+    home.install();
+    let mut state = read_state(&home.data()).unwrap();
+    for name in ["managed", "version", "dirs", "files"] {
+        state.as_object_mut().unwrap().shift_remove(name);
+    }
+    write_state(&home.data(), &state).unwrap();
+    home.install();
+    ok(&home.uninstall(false, &runner()));
+    for file in [
+        ".claude/commands/lead.md",
+        ".config/opencode/plugin/inband.js",
+    ] {
+        assert!(!home.path(file).exists(), "{file}");
+    }
 }

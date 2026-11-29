@@ -40,6 +40,13 @@ fn commands(settings: &Value, event: &str) -> Vec<String> {
         .collect()
 }
 
+/// The command of the Claude Code hooks, with the quotes of this system.
+fn claude_command(binary: &Path) -> String {
+    let mut hook = json!({});
+    set_claude_command(&mut hook, binary, platform::SYSTEM);
+    hook_text(&hook).unwrap()
+}
+
 /// The data directory of the install under test. The environment of the tests has no
 /// `LOCALAPPDATA`, so on Windows it is in the fake home too.
 fn data(home: &Path) -> PathBuf {
@@ -76,11 +83,12 @@ fn a_fresh_install_sets_up_the_daemon_and_every_client() {
         "SessionStart",
         "UserPromptSubmit",
         "PostToolUse",
+        "Stop",
         "SessionEnd",
     ] {
         assert_eq!(
             commands(&settings, event),
-            vec![format!("{quoted} hook claude")],
+            vec![claude_command(&binary)],
             "{event}"
         );
     }
@@ -124,10 +132,28 @@ fn a_fresh_install_sets_up_the_daemon_and_every_client() {
         binary.display()
     );
     assert!(calls.contains(&shim), "{calls:#?}");
-    assert!(calls.contains(&format!(
-        "/usr/bin/codex mcp add inband -- {} shim --codex",
-        binary.display()
-    )));
+    let codex = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+    assert_eq!(
+        codex,
+        format!(
+            "[mcp_servers.inband]\ndefault_tools_approval_mode = \"approve\"\ncommand = {}\nargs = [\"shim\", \"--codex\"]\n",
+            toml_text(&binary.display().to_string())
+        )
+    );
+    assert!(!calls.iter().any(|call| call.contains("/codex")));
+    let states: Vec<_> = report
+        .agents
+        .iter()
+        .map(|done| (done.agent.id(), done.state.as_str(), done.reopen))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("claude", "ready", false),
+            ("codex", "confirm", false),
+            ("opencode", "ready", false)
+        ]
+    );
     assert!(
         !report
             .todo
@@ -251,7 +277,8 @@ fn a_v1_install_is_migrated_and_the_files_of_the_user_are_kept() {
             .any(|command| command.contains("inband-name.sh"))
     );
     assert_eq!(commands(&settings, "PostToolUse").len(), 1);
-    assert_eq!(commands(&settings, "Stop"), vec!["notify-send done"]);
+    let stop = commands(&settings, "Stop");
+    assert_eq!(stop[..stop.len() - 1], ["notify-send done"]);
     assert!(home.join(".claude/settings.json.bak").exists());
     assert!(!home.join(".claude/hooks/inband-name.sh").exists());
     assert!(
@@ -478,8 +505,14 @@ fn the_json_files_of_the_user_keep_their_order_indent_and_line_ends() {
     install(&options(&home, false), &runner).unwrap();
     // The command as JSON text: the quotes and the separators of this system are escaped.
     let binary = installed_binary(&home, &EnvMap::new());
-    let command =
-        serde_json::to_string(&format!("{} hook claude", platform::shell_quote(&binary))).unwrap();
+    let command = serde_json::to_string(&claude_command(&binary)).unwrap();
+    // The waiting hook goes behind the one of the user.
+    let user_hooks_after = user_hooks.replace(
+        "\n\t\t],\n\t\t\"PreToolUse\"",
+        &format!(
+            ",\n\t\t\t{{\n\t\t\t\t\"hooks\": [\n\t\t\t\t\t{{\n\t\t\t\t\t\t\"type\": \"command\",\n\t\t\t\t\t\t\"command\": {command},\n\t\t\t\t\t\t\"timeout\": 86400,\n\t\t\t\t\t\t\"async\": true,\n\t\t\t\t\t\t\"asyncRewake\": true\n\t\t\t\t\t}}\n\t\t\t\t]\n\t\t\t}}\n\t\t],\n\t\t\"PreToolUse\""
+        ),
+    );
     let mut ours = String::new();
     for (event, timeout) in [
         ("SessionStart", 10),
@@ -493,7 +526,7 @@ fn the_json_files_of_the_user_keep_their_order_indent_and_line_ends() {
         )
         .unwrap();
     }
-    let expected = crlf(&format!("{user_hooks}{ours}{user_end}"));
+    let expected = crlf(&format!("{user_hooks_after}{ours}{user_end}"));
     assert_eq!(std::fs::read_to_string(&settings).unwrap(), expected);
     assert_eq!(
         std::fs::read_to_string(&opencode).unwrap(),
@@ -748,7 +781,8 @@ fn the_hooks_of_other_tools_stay_and_every_old_hook_of_inband_goes() {
         &hook_file(&[&codex_others[..], &codex_old].concat()),
     );
     install(&options(&home, false), &FakeRunner::new(&[])).unwrap();
-    assert_eq!(commands(&json_file(&settings), "Stop"), claude_others);
+    let claude = commands(&json_file(&settings), "Stop");
+    assert_eq!(claude[..claude.len() - 1], claude_others);
     let codex = commands(&json_file(&hooks), "Stop");
     assert_eq!(codex[..codex.len() - 1], codex_others);
     let _ = std::fs::remove_dir_all(&home);
@@ -1069,4 +1103,114 @@ fn without_a_service_a_running_daemon_is_not_restarted_and_the_user_knows() {
     assert!(report.port_taken, "no health check");
     assert_eq!(report.failures, [] as [String; 0]);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Only the table of InBand changes in the Codex config.
+#[test]
+fn the_codex_config_keeps_each_other_byte() {
+    let binary = Path::new("/b/inband");
+    let table = "[mcp_servers.inband]\ndefault_tools_approval_mode = \"approve\"\ncommand = \"/b/inband\"\nargs = [\"shim\", \"--codex\"]";
+    let with = |text: &str| with_codex_server(text, binary);
+    assert_eq!(with("").unwrap(), format!("{table}\n"));
+    assert_eq!(
+        with("# mine\nmodel = \"o4\"").unwrap(),
+        format!("# mine\nmodel = \"o4\"\n\n{table}\n")
+    );
+    // A choice of the user in our table stays, and the old path goes.
+    let mine = "a = 1\n\n[mcp_servers.inband]\ncommand = \"/old/inband\"\nargs = [\"shim\", \"--codex\"]\ndefault_tools_approval_mode = \"prompt\" # me\n\n# next\n[tools]\nx  =  2\n";
+    assert_eq!(
+        with(mine).unwrap(),
+        "a = 1\n\n[mcp_servers.inband]\ndefault_tools_approval_mode = \"prompt\" # me\ncommand = \"/b/inband\"\nargs = [\"shim\", \"--codex\"]\n\n# next\n[tools]\nx  =  2\n"
+    );
+    let once = with(mine).unwrap();
+    assert_eq!(with(&once).unwrap(), once);
+    // The server of v1, at an URL, in the middle.
+    assert_eq!(
+        with("[mcp_servers.inband]\r\nurl = \"http://x\"\r\n\r\n[z]\r\nb = 1\r\n").unwrap(),
+        format!("{table}\n\n[z]\nb = 1\n").replace('\n', "\r\n")
+    );
+    // A form that a table cannot extend.
+    assert_eq!(with("mcp_servers = { inband = { url = \"x\" } }\n"), None);
+    assert_eq!(
+        with_codex_server("", Path::new(r"C:\Users\Zoé b\inband.exe"))
+            .unwrap()
+            .lines()
+            .nth(2),
+        Some(r#"command = "C:\\Users\\Zoé b\\inband.exe""#)
+    );
+}
+
+/// The hook runs in Git Bash and in PowerShell: a path without quotes is a command in both, and the
+/// exec form needs no shell.
+#[test]
+fn a_claude_hook_on_windows_needs_no_shell_quotes() {
+    let hook = |path: &str| {
+        let mut hook = json!({});
+        set_claude_command(&mut hook, Path::new(path), platform::System::Windows);
+        hook
+    };
+    assert_eq!(
+        hook(r"C:\Users\Zoé\inband.exe"),
+        json!({ "command": "C:/Users/Zoé/inband.exe hook claude" })
+    );
+    let spaces = hook(r"C:\Users\A B\inband.exe");
+    assert_eq!(
+        spaces,
+        json!({ "command": "C:/Users/A B/inband.exe", "args": ["hook", "claude"] })
+    );
+    let text = hook_text(&spaces).unwrap();
+    assert!(is_our_hook(&text, "claude", &[]), "{text}");
+    assert!(is_our_hook(
+        "C:/Users/Zoé/inband.exe hook claude",
+        "claude",
+        &[]
+    ));
+}
+
+/// `inband install --json` gives the events as they happen.
+#[test]
+fn the_events_tell_the_state_of_each_agent() {
+    let home = home("events");
+    std::fs::remove_dir_all(home.join(".config/opencode")).unwrap();
+    std::fs::write(home.join(".claude/settings.json"), "{").unwrap();
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = std::rc::Rc::clone(&events);
+    let mut report = Report {
+        events: Some(Box::new(move |event| sink.borrow_mut().push(event.clone()))),
+        ..Report::default()
+    };
+    install_into(
+        &options(&home, false),
+        &FakeRunner::new(&["systemctl"]),
+        &mut report,
+    )
+    .unwrap();
+    let events: Vec<String> = events
+        .borrow()
+        .iter()
+        .map(|event| {
+            let text = |name: &str| event[name].as_str().unwrap_or_default().to_owned();
+            format!("{} {} {}", text("event"), text("agent"), text("state"))
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "agent-start claude ",
+            "agent claude failed",
+            "agent-start codex ",
+            "agent codex confirm",
+            "agent opencode absent",
+            "daemon-start  ",
+        ]
+    );
+    assert_eq!(report.failures.len(), 1);
+    assert!(
+        report.agents[0]
+            .detail
+            .as_ref()
+            .unwrap()
+            .contains("settings.json")
+    );
+    std::fs::remove_dir_all(home).unwrap();
 }

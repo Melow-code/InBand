@@ -26,6 +26,8 @@ const CREATED: &str = "created";
 const DIRS: &str = "dirs";
 /// The installer recorded which command and plugin files it made. An install of 2.1.0 did not.
 const MANAGED: &str = "managed";
+/// The version that installed.
+const VERSION: &str = "version";
 /// The digest of the file after the install.
 const INSTALLED: &str = "installed";
 
@@ -227,13 +229,32 @@ pub(crate) fn set_recorded(data: &Path) -> Result<(), InstallError> {
     write_state(data, &state)
 }
 
-/// Forgets that the install recorded its files, when the state holds nothing else.
-pub(crate) fn forget_recorded(data: &Path) -> Result<(), InstallError> {
+/// Records the version that installed.
+pub(crate) fn set_version(data: &Path) -> Result<(), InstallError> {
+    let mut state = read_state(data)?;
+    state[VERSION] = json!(env!("CARGO_PKG_VERSION"));
+    write_state(data, &state)
+}
+
+/// Returns `true` when the last install was of another version.
+pub(crate) fn is_other_version(state: &Value) -> bool {
+    state[VERSION]
+        .as_str()
+        .is_some_and(|version| version != env!("CARGO_PKG_VERSION"))
+}
+
+/// Forgets the version, and that the install recorded its files when nothing else is recorded.
+pub(crate) fn forget_install(data: &Path) -> Result<(), InstallError> {
     let mut state = read_state(data)?;
     let Some(object) = state.as_object_mut() else {
         return Ok(());
     };
-    if object.len() == 1 && object.shift_remove(MANAGED).is_some() {
+    let before = object.len();
+    object.shift_remove(VERSION);
+    if object.len() == 1 {
+        object.shift_remove(MANAGED);
+    }
+    if object.len() != before {
         write_state(data, &state)?;
     }
     Ok(())
