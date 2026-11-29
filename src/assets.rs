@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 use crate::config::EnvMap;
 
@@ -34,6 +35,18 @@ const OLD_OPENCODE_PROMPT: &str =
 /// The line of the plugin that names the binary. The installer puts the full path in it.
 const PLUGIN_BIN_LINE: &str = "process.env.INBAND_BIN || \"inband\"";
 
+/// The SHA-256 of each command and plugin that a release published (2.0.0 and 2.1.0), with the plugin
+/// before the installer puts the path of the binary in it. Not by name: the user can have a command
+/// with the same name.
+const PUBLISHED: [&str; 7] = [
+    "e1420e1d5da9cdd16ce2026cfe568977886781c091ea89383ba720f6862f614f",
+    "66938563e7fd29f6ccf34bd629d0df47f43fddcc969d694d6bfa3f2a379d1358",
+    "439c32753866e9785a901f85000b5eb33912868cfdd4b1289c810cc7fb58341c",
+    "679dd4bd2413aa676f58492bbc4467b7552cea0e2b8782a9688868289260bbc7",
+    "ceb95f9591eecf3360e1cbc1cb363738578410bf72d7fc78c94f3c53e0f8caed",
+    "00ead03118cf4d3be35ad51747240ec54b4f456cc1bb17fa23a2606711c21f48",
+    "8f3eb1ac576877fb00c0209bf22b7a02a7680f5bbb88437d651791522c4d592e",
+];
 /// The lines that only the plugin has, one for each version that the installer wrote.
 const PLUGIN_MARKS: [&str; 4] = [
     " * @file The InBand plugin for OpenCode 2.",
@@ -67,6 +80,38 @@ pub fn is_written_by_inband(text: &str) -> bool {
         .chain([OLD_OPENCODE_PROMPT])
         .collect();
     has_line(text, &marks)
+}
+
+/// Returns `true` when `text` is, byte for byte, a command or a plugin of a release or of this
+/// version, whatever binary the plugin names and whatever its line ends are: it has nothing of the
+/// user in it.
+#[must_use]
+pub fn is_published(text: &str) -> bool {
+    let text = without_plugin_binary(&text.replace("\r\n", "\n"));
+    let current = CLAUDE_COMMANDS
+        .iter()
+        .chain(&OPENCODE_COMMANDS)
+        .chain([&OPENCODE_PLUGIN, &OPENCODE_2_PLUGIN])
+        .any(|published| *published == text);
+    current || PUBLISHED.contains(&hex::encode(Sha256::digest(text.as_bytes())).as_str())
+}
+
+/// Returns a plugin with the line that names the binary as it is before the install.
+fn without_plugin_binary(text: &str) -> String {
+    const START: &str = "const BIN = process.env.INBAND_BIN || ";
+    text.split_inclusive('\n')
+        .map(|line| {
+            let is_path = line
+                .strip_prefix(START)
+                .and_then(|rest| rest.trim_end().strip_suffix(';'))
+                .is_some_and(|name| serde_json::from_str::<String>(name).is_ok());
+            if is_path {
+                format!("const BIN = {PLUGIN_BIN_LINE};\n")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect()
 }
 
 /// Returns `true` when `text` is the `/lead` command of a v1 install of Claude Code.
@@ -296,6 +341,31 @@ mod tests {
             assert!(plugin.contains("process.env.INBAND_BIN || \"/home/u/.local/bin/inband\""));
             assert!(!plugin.contains(PLUGIN_BIN_LINE));
         }
+    }
+
+    #[test]
+    fn a_file_of_a_release_is_known_by_its_whole_text() {
+        for text in CLAUDE_COMMANDS.iter().chain(&OPENCODE_COMMANDS) {
+            assert!(is_published(text));
+            assert!(is_published(&text.replace('\n', "\r\n")));
+            assert!(!is_published(&format!("{text}\nMine.\n")));
+        }
+        // The OpenCode commands of 2.0.0 and 2.1.0.
+        let old = OPENCODE_COMMANDS[0].replace(" (lead)", "");
+        assert!(is_published(&old));
+        for plugin in [OPENCODE_PLUGIN, OPENCODE_2_PLUGIN] {
+            for binary in ["/home/u/.local/bin/inband", r"C:\a b\inband.exe"] {
+                let text = opencode_plugin(plugin, Path::new(binary));
+                assert!(is_published(&text), "{binary}");
+                assert!(!is_published(&text.replace("60_000", "9")));
+                // Not only another path: other code.
+                assert!(!is_published(&text.replace(
+                    "process.env.INBAND_BIN || ",
+                    "process.env.INBAND_BIN || evil() || "
+                )));
+            }
+        }
+        assert!(!is_published("") && !is_published("my own command"));
     }
 
     #[test]

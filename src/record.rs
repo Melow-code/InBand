@@ -24,8 +24,6 @@ const BACKUP_SUFFIX: &str = ".bak";
 const CREATED: &str = "created";
 /// The directories that the installer made.
 const DIRS: &str = "dirs";
-/// The installer recorded which command and plugin files it made. An install of 2.1.0 did not.
-const MANAGED: &str = "managed";
 /// The version that installed.
 const VERSION: &str = "version";
 /// The digest of the file after the install.
@@ -215,20 +213,6 @@ pub(crate) fn remove_dirs(data: &Path) -> Result<(), InstallError> {
     write_state(data, &state)
 }
 
-/// Returns `true` after an install of 2.1.0: it left a state, but did not record the command and
-/// plugin files that it made.
-pub(crate) fn is_unrecorded_install(data: &Path) -> Result<bool, InstallError> {
-    let state = read_state(data)?;
-    let empty = state.as_object().is_none_or(serde_json::Map::is_empty);
-    Ok(!empty && state.get(MANAGED).is_none())
-}
-
-pub(crate) fn set_recorded(data: &Path) -> Result<(), InstallError> {
-    let mut state = read_state(data)?;
-    state[MANAGED] = json!(true);
-    write_state(data, &state)
-}
-
 /// Records the version that installed.
 pub(crate) fn set_version(data: &Path) -> Result<(), InstallError> {
     let mut state = read_state(data)?;
@@ -243,18 +227,13 @@ pub(crate) fn is_other_version(state: &Value) -> bool {
         .is_some_and(|version| version != env!("CARGO_PKG_VERSION"))
 }
 
-/// Forgets the version, and that the install recorded its files when nothing else is recorded.
-pub(crate) fn forget_install(data: &Path) -> Result<(), InstallError> {
+/// Forgets the version.
+pub(crate) fn forget_version(data: &Path) -> Result<(), InstallError> {
     let mut state = read_state(data)?;
-    let Some(object) = state.as_object_mut() else {
-        return Ok(());
-    };
-    let before = object.len();
-    object.shift_remove(VERSION);
-    if object.len() == 1 {
-        object.shift_remove(MANAGED);
-    }
-    if object.len() != before {
+    let removed = state
+        .as_object_mut()
+        .and_then(|object| object.shift_remove(VERSION));
+    if removed.is_some() {
         write_state(data, &state)?;
     }
     Ok(())

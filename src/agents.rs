@@ -165,8 +165,6 @@ pub(crate) struct Setup<'a> {
     /// The installed binary first, then the one of the previous install.
     pub binaries: &'a [std::path::PathBuf],
     pub runner: &'a dyn Runner,
-    /// The previous install was 2.1.0, see [`crate::record::is_unrecorded_install`].
-    pub unrecorded: bool,
 }
 
 impl Setup<'_> {

@@ -705,60 +705,101 @@ fn the_copy_of_a_v1_opencode_config_stays_and_the_record_goes() {
     assert!(!home.data().join(STATE_FILE).exists(), "nothing to undo");
 }
 
-/// The command files of an older InBand, from before the install, and the directories of the user
-/// stay.
+/// A command of InBand that the user changed, and the directories of the user, stay.
 #[test]
 fn what_was_there_before_the_install_stays() {
     let home = Home::new("before", Manager::Systemd);
     home.write("inband-build", "binary");
-    let current = ClientDirs::new(&home.dir, &home.env())
-        .managed_files()
-        .into_iter()
-        .find(|file| file.path.ends_with(".claude/commands/join.md"))
-        .unwrap();
-    let older = format!("---\nold: true\n{}", current.text);
-    home.write(".claude/commands/lead.md", &older.replace("/join", "/lead"));
-    home.write(".claude/commands/join.md", &current.text);
+    let current = managed(&home, ".claude/commands/lead.md");
+    let changed = format!("{}\nAnd be kind.\n", current.text);
+    home.write(".claude/commands/lead.md", &changed);
     std::fs::create_dir_all(home.path(".config/opencode/plugin")).unwrap();
     let before = home.files();
     for _ in 0..2 {
         home.install();
         home.install();
-        assert_ne!(home.read(".claude/commands/lead.md"), older);
+        assert_eq!(home.read(".claude/commands/lead.md"), current.text);
         ok(&home.uninstall(false, &runner()));
-        assert_eq!(
-            home.read(".claude/commands/lead.md"),
-            older.replace("/join", "/lead")
-        );
-        assert_eq!(home.read(".claude/commands/join.md"), current.text);
-        assert!(!home.path(".claude/commands/solo.md").exists());
+        assert_eq!(home.read(".claude/commands/lead.md"), changed);
+        for gone in [
+            ".claude/commands/solo.md",
+            ".config/opencode/command",
+            ".config/opencode/plugins",
+        ] {
+            assert!(!home.path(gone).exists(), "{gone}");
+        }
         assert!(
             home.path(".config/opencode/plugin").is_dir(),
             "not made by InBand"
         );
-        assert!(!home.path(".config/opencode/command").exists());
-        assert!(!home.path(".config/opencode/plugins").exists());
     }
     ok(&home.uninstall(true, &runner()));
     assert_eq!(home.files(), before);
 }
 
-/// 2.1.0 recorded no command files: they are its own.
+fn managed(home: &Home, path: &str) -> crate::assets::ManagedFile {
+    ClientDirs::new(&home.dir, &home.env())
+        .managed_files()
+        .into_iter()
+        .find(|file| file.path == home.path(path))
+        .unwrap()
+}
+
+/// The files of an earlier release go, with the record of that install, without one (2.0.0, 2.1.0),
+/// and after the data directory was lost, with and without a new install.
 #[test]
-fn the_files_of_2_1_0_go() {
-    let home = Home::new("from-2-1-0", Manager::Systemd);
-    home.install();
-    let mut state = read_state(&home.data()).unwrap();
-    for name in ["managed", "version", "dirs", "files"] {
-        state.as_object_mut().unwrap().shift_remove(name);
+fn the_files_of_every_release_go() {
+    for lost in [false, true] {
+        for again in [false, true] {
+            let home = Home::new("releases", Manager::Systemd);
+            home.write("inband-build", "binary");
+            let before = home.files();
+            home.install();
+            for name in ["lead", "join", "solo"] {
+                let path = format!(".config/opencode/command/{name}.md");
+                let old = home.read(&path).replace(&format!(" ({name})"), "");
+                home.write(&path, &old);
+            }
+            let mut state = read_state(&home.data()).unwrap();
+            for name in ["version", "dirs", "files"] {
+                state.as_object_mut().unwrap().shift_remove(name);
+            }
+            write_state(&home.data(), &state).unwrap();
+            if lost {
+                std::fs::remove_dir_all(home.data()).unwrap();
+            }
+            if again {
+                home.install();
+            }
+            home.uninstall(true, &runner());
+            let left: Vec<_> = home
+                .files()
+                .into_iter()
+                .filter(|file| !before.contains(file))
+                .filter(|(path, _)| {
+                    let path = path.display().to_string().replace('\\', "/");
+                    path.contains("/commands/") || path.contains("/opencode/")
+                })
+                .collect();
+            assert_eq!(left, [], "lost {lost}, again {again}");
+        }
     }
-    write_state(&home.data(), &state).unwrap();
-    home.install();
-    ok(&home.uninstall(false, &runner()));
-    for file in [
-        ".claude/commands/lead.md",
-        ".config/opencode/plugin/inband.js",
-    ] {
-        assert!(!home.path(file).exists(), "{file}");
+}
+
+/// A plugin that the user changed stays as a copy: it names a binary that goes.
+#[test]
+fn a_changed_plugin_does_not_run_without_its_binary() {
+    for installed in [false, true] {
+        let home = Home::new("changed-plugin", Manager::Systemd);
+        home.write("inband-build", "binary");
+        let plugin = ".config/opencode/plugin/inband.js";
+        let changed = format!("{}\n// mine\n", managed(&home, plugin).text);
+        home.write(plugin, &changed);
+        if installed {
+            home.install();
+        }
+        ok(&home.uninstall(false, &runner()));
+        assert!(!home.path(plugin).exists());
+        assert_eq!(home.read(&format!("{plugin}.bak")), changed);
     }
 }

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::agents::{Agent, AgentReport, EventSink, Setup, claude_config, is_claude_server};
 use crate::assets::{
-    ClientDirs, TEAM_COMMANDS, is_v1_lead, is_v1_team_command, is_written_by_inband,
+    ClientDirs, TEAM_COMMANDS, is_published, is_v1_lead, is_v1_team_command, is_written_by_inband,
 };
 use crate::codex_config::{self, CodexConfigError};
 use crate::config::{EnvMap, load_bridge_config};
@@ -290,7 +290,6 @@ pub fn install_into(
         Some(binary) => Some(given_binary(binary)?),
         None => package_binary(&options.source_binary),
     };
-    let unrecorded = record::is_unrecorded_install(&data)?;
     let mut state = crate::service::read_state(&data)?;
     // The hooks of the previous install name its binary.
     let previous = state["binary"].as_str().map(PathBuf::from);
@@ -346,14 +345,12 @@ pub fn install_into(
         data: &data,
         binaries: &binaries,
         runner,
-        unrecorded,
     };
     for agent in Agent::ALL {
         let done = setup.agent(agent, updated, report);
         report.event(&done.event());
         report.agents.push(done);
     }
-    record::set_recorded(&data)?;
 
     if options.service && !options.client_only {
         report.step("Daemon service");
@@ -1025,10 +1022,11 @@ fn write_owned(
             set_aside(path, report)?;
             record::created(data, path)?;
         } else if !record::is_known(data, path)? {
-            if setup.unrecorded {
+            // The record of an earlier install can be lost, and 2.1.0 and 2.0.0 wrote none.
+            if is_published(existing) {
                 record::created(data, path)?;
-            } else if existing != text {
-                // A file of an older InBand, from before this install.
+            } else {
+                // A file of InBand that the user changed, from before this install.
                 record::write_backup(data, path, existing)?;
             }
         }
