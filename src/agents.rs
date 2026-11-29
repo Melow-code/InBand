@@ -15,10 +15,11 @@ use std::time::SystemTime;
 use serde_json::{Value, json};
 
 use crate::assets::ClientDirs;
+use crate::codex_config;
 use crate::config::EnvMap;
 use crate::install::{
-    InstallError, Report, Runner, client_present, data_dir, hook_events, install_claude,
-    install_codex, install_opencode, read_json, read_optional,
+    InstallError, Report, Runner, client_present, codex_error, data_dir, hook_events,
+    install_claude, install_codex, install_opencode, read_json, read_optional,
 };
 
 /// Receives the events of an install.
@@ -240,8 +241,9 @@ impl Setup<'_> {
         self.check_hooks(&path, &hooks, Agent::Codex)?;
         let config = self.dirs.codex.join("config.toml");
         let text = read_optional(&config)?.unwrap_or_default();
-        let shim = toml_text(&self.dirs.binary.display().to_string());
-        if !(text.contains(&shim) && text.contains("\"shim\"")) {
+        if !codex_config::has_server(&text, &self.dirs.binary)
+            .map_err(|error| codex_error(&config, &error))?
+        {
             return Err(not_there("MCP server inband", &config));
         }
         let written = std::fs::metadata(&path)
@@ -325,11 +327,6 @@ pub(crate) fn claude_config(home: &Path, env: &EnvMap) -> std::path::PathBuf {
 /// Returns `true` for the MCP server that runs the shim of `binary`.
 pub(crate) fn is_claude_server(server: &Value, binary: &Path) -> bool {
     server["command"] == json!(binary.display().to_string()) && server["args"] == json!(["shim"])
-}
-
-/// Returns a TOML string. JSON has the same quotes and escapes.
-pub(crate) fn toml_text(text: &str) -> String {
-    Value::String(text.to_owned()).to_string()
 }
 
 /// The agents that this machine has, for the first screen of a setup, and whether InBand is

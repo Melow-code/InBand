@@ -582,26 +582,27 @@ fn hooks_of_other_programs_are_not_ours() {
 }
 
 #[test]
-fn a_server_in_an_inline_table_goes_through_codex() {
+fn a_server_in_an_inline_table_goes() {
     let home = Home::new("inline", Manager::Systemd);
     home.write(
         ".codex/config.toml",
         "[mcp_servers]\ninband = { command = \"/b/inband\", args = [\"shim\", \"--codex\"] }\n",
     );
-    let with = runner();
-    ok(&home.uninstall(false, &with));
-    assert!(
-        with.calls()
-            .contains(&"/usr/bin/codex mcp remove inband".to_owned())
-    );
-    let report = home.uninstall(false, &FakeRunner::new(&[]));
-    assert_eq!(report.failures.len(), 1);
-    // The server of another product is not ours.
-    home.write(
-        ".codex/config.toml",
-        "[mcp_servers.inband-app]\ncommand = \"/b/inband-app\"\nargs = [\"shim\"]\n",
-    );
     ok(&home.uninstall(false, &FakeRunner::new(&[])));
+    assert_eq!(home.read(".codex/config.toml"), "[mcp_servers]\n");
+    // The server of another product is not ours.
+    let other = "[mcp_servers.inband-app]\ncommand = \"/b/inband-app\"\nargs = [\"shim\"]\n";
+    home.write(".codex/config.toml", other);
+    ok(&home.uninstall(false, &FakeRunner::new(&[])));
+    assert_eq!(home.read(".codex/config.toml"), other);
+    // What is not TOML stays, and the uninstall says so.
+    home.write(".codex/config.toml", "[mcp_servers.inband]\ncommand =\n");
+    let report = home.uninstall(false, &FakeRunner::new(&[]));
+    assert!(report.failures[0].contains("not valid TOML"));
+    assert_eq!(
+        home.read(".codex/config.toml"),
+        "[mcp_servers.inband]\ncommand =\n"
+    );
 }
 
 #[test]

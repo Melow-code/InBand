@@ -8,6 +8,7 @@ pub mod assets;
 pub mod auth;
 pub mod bridge;
 pub mod client;
+mod codex_config;
 pub mod codex_session;
 pub mod config;
 pub mod daemon;

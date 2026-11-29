@@ -144,7 +144,7 @@ fn check_the_clients(home: &Path, report: &Report, calls: &[String]) {
         codex,
         format!(
             "[mcp_servers.inband]\ndefault_tools_approval_mode = \"approve\"\ncommand = {}\nargs = [\"shim\", \"--codex\"]\n",
-            toml_text(&binary.display().to_string())
+            json!(binary.display().to_string())
         )
     );
     assert!(!calls.iter().any(|call| call.contains("/codex")));
@@ -430,31 +430,6 @@ fn an_opencode_config_with_comments_is_left_to_the_user() {
 }
 
 #[test]
-fn codex_calls_the_inband_tools_without_approval_prompts() {
-    let home = home("approve");
-    let config = home.join(".codex/config.toml");
-    write(
-        &config,
-        "model = \"o4\"\n\n[mcp_servers.inband]\ncommand = \"/b/inband\"\nargs = [\"shim\", \"--codex\"]\n\n[mcp_servers.other]\ncommand = \"x\"\n",
-    );
-    let mut report = Report::default();
-    approve_codex_tools(&config, &mut report).unwrap();
-    approve_codex_tools(&config, &mut report).unwrap();
-    let text = std::fs::read_to_string(&config).unwrap();
-    assert_eq!(
-        text.matches("default_tools_approval_mode").count(),
-        1,
-        "{text}"
-    );
-    let inband = text.split("[mcp_servers.other]").next().unwrap();
-    assert!(
-        inband.contains("[mcp_servers.inband]\ndefault_tools_approval_mode = \"approve\""),
-        "{text}"
-    );
-    assert!(text.ends_with("[mcp_servers.other]\ncommand = \"x\"\n"));
-}
-
-#[test]
 fn running_it_again_restores_a_changed_file() {
     let home = home("restore");
     install(&options(&home, false), &FakeRunner::new(&[])).unwrap();
@@ -545,23 +520,6 @@ fn the_json_files_of_the_user_keep_their_order_indent_and_line_ends() {
     assert_eq!(
         std::fs::read_to_string(&opencode).unwrap(),
         crlf(opencode_kept)
-    );
-    std::fs::remove_dir_all(home).unwrap();
-}
-
-/// The Codex config keeps its line ends and a missing final line end.
-#[test]
-fn the_codex_config_keeps_its_line_ends() {
-    let home = home("codex-crlf");
-    let config = home.join(".codex/config.toml");
-    write(
-        &config,
-        "model = \"o4\"\r\n\r\n[mcp_servers.inband]\r\ncommand = \"/b/inband\"",
-    );
-    approve_codex_tools(&config, &mut Report::default()).unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&config).unwrap(),
-        "model = \"o4\"\r\n\r\n[mcp_servers.inband]\r\ndefault_tools_approval_mode = \"approve\"\r\ncommand = \"/b/inband\""
     );
     std::fs::remove_dir_all(home).unwrap();
 }
@@ -1112,41 +1070,6 @@ fn without_a_service_a_running_daemon_is_not_restarted_and_the_user_knows() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// Only the table of InBand changes in the Codex config.
-#[test]
-fn the_codex_config_keeps_each_other_byte() {
-    let binary = Path::new("/b/inband");
-    let table = "[mcp_servers.inband]\ndefault_tools_approval_mode = \"approve\"\ncommand = \"/b/inband\"\nargs = [\"shim\", \"--codex\"]";
-    let with = |text: &str| with_codex_server(text, binary);
-    assert_eq!(with("").unwrap(), format!("{table}\n"));
-    assert_eq!(
-        with("# mine\nmodel = \"o4\"").unwrap(),
-        format!("# mine\nmodel = \"o4\"\n\n{table}\n")
-    );
-    // A choice of the user in our table stays, and the old path goes.
-    let mine = "a = 1\n\n[mcp_servers.inband]\ncommand = \"/old/inband\"\nargs = [\"shim\", \"--codex\"]\ndefault_tools_approval_mode = \"prompt\" # me\n\n# next\n[tools]\nx  =  2\n";
-    assert_eq!(
-        with(mine).unwrap(),
-        "a = 1\n\n[mcp_servers.inband]\ndefault_tools_approval_mode = \"prompt\" # me\ncommand = \"/b/inband\"\nargs = [\"shim\", \"--codex\"]\n\n# next\n[tools]\nx  =  2\n"
-    );
-    let once = with(mine).unwrap();
-    assert_eq!(with(&once).unwrap(), once);
-    // The server of v1, at an URL, in the middle.
-    assert_eq!(
-        with("[mcp_servers.inband]\r\nurl = \"http://x\"\r\n\r\n[z]\r\nb = 1\r\n").unwrap(),
-        format!("{table}\n\n[z]\nb = 1\n").replace('\n', "\r\n")
-    );
-    // A form that a table cannot extend.
-    assert_eq!(with("mcp_servers = { inband = { url = \"x\" } }\n"), None);
-    assert_eq!(
-        with_codex_server("", Path::new(r"C:\Users\Zoé b\inband.exe"))
-            .unwrap()
-            .lines()
-            .nth(2),
-        Some(r#"command = "C:\\Users\\Zoé b\\inband.exe""#)
-    );
-}
-
 /// The hook runs in Git Bash and in PowerShell: a path without quotes is a command in both, and the
 /// exec form needs no shell.
 #[test]
@@ -1219,5 +1142,24 @@ fn the_events_tell_the_state_of_each_agent() {
             .unwrap()
             .contains("settings.json")
     );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A Codex configuration that is not TOML stays, and the agent is not "connected".
+#[test]
+fn a_codex_config_that_is_not_toml_is_a_failed_agent() {
+    let home = home("not-toml");
+    let config = home.join(".codex/config.toml");
+    for text in ["model = \n", "note = \"\"\"\n[mcp_servers.inband]\n"] {
+        write(&config, text);
+        let report = install(&options(&home, false), &FakeRunner::new(&["codex"])).unwrap();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+        assert_eq!(report.agents[1].state.as_str(), "failed");
+        assert!(
+            report.failures[0].contains("not valid TOML"),
+            "{:?}",
+            report.failures
+        );
+    }
     std::fs::remove_dir_all(home).unwrap();
 }

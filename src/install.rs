@@ -10,12 +10,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::agents::{
-    Agent, AgentReport, EventSink, Setup, claude_config, is_claude_server, toml_text,
-};
+use crate::agents::{Agent, AgentReport, EventSink, Setup, claude_config, is_claude_server};
 use crate::assets::{
     ClientDirs, TEAM_COMMANDS, is_v1_lead, is_v1_team_command, is_written_by_inband,
 };
+use crate::codex_config::{self, CodexConfigError};
 use crate::config::{EnvMap, load_bridge_config};
 use crate::platform::{self, Access};
 use crate::record;
@@ -59,8 +58,6 @@ const V1_CODEX_MESSAGES: [&str; 4] = [
     "Registering the agent-bridge mailbox",
     "Checking the agent-bridge mailbox",
 ];
-const CODEX_TABLE: &str = "[mcp_servers.inband]";
-const CODEX_APPROVE: &str = "default_tools_approval_mode = \"approve\"";
 /// The longest wait of a hook for mail, in seconds. The wait ends earlier, with its session.
 const WAIT_TIMEOUT: u64 = 86_400;
 /// The port of the daemon when `config.json` names none.
@@ -1319,79 +1316,23 @@ pub(crate) fn install_codex(setup: &Setup<'_>, report: &mut Report) -> Result<bo
     let config = dir.join("config.toml");
     let pristine = record_codex_config(data, &config)?;
     let text = read_optional(&config)?;
-    match with_codex_server(text.as_deref().unwrap_or_default(), binary) {
-        Some(updated) => {
+    match codex_config::with_server(text.as_deref().unwrap_or_default(), binary) {
+        Ok(updated) => {
             if text.as_deref() != Some(updated.as_str()) {
                 record::create_dir(data, dir)?;
                 write_file(&config, &updated, None)?;
             }
             report.say("MCP server inband added: the shim, without approval prompts");
         }
-        None => add_codex_server_with_program(setup, &config, report)?,
+        Err(CodexConfigError::Form) if setup.runner.find("codex").is_some() => {
+            add_codex_server_with_program(setup, &config, report)?;
+        }
+        Err(error) => return Err(codex_error(&config, &error)),
     }
     if pristine && config.exists() {
         record::installed(data, &config)?;
     }
     Ok(changed)
-}
-
-/// Returns a Codex configuration with the server of InBand, or `None` when the file sets its
-/// servers in a form that a table cannot extend, such as an inline table. The other lines keep each
-/// byte.
-fn with_codex_server(text: &str, binary: &Path) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    let command = format!("command = {}", toml_text(&binary.display().to_string()));
-    let args = "args = [\"shim\", \"--codex\"]";
-    let header = lines.iter().position(|line| is_codex_table(line));
-    if header.is_none() && lines.iter().any(|line| is_codex_key(line)) {
-        return None;
-    }
-    let table = [CODEX_TABLE, CODEX_APPROVE, &command, args];
-    let mut updated: Vec<&str>;
-    if let Some(start) = header {
-        let end = codex_table_end(&lines, start);
-        if lines[start..end]
-            .iter()
-            .any(|line| line.contains("\"shim\""))
-        {
-            // Our table: the other settings in it are the choice of the user.
-            let is = |line: &str, key: &str| {
-                line.trim_start()
-                    .strip_prefix(key)
-                    .is_some_and(|rest| rest.trim_start().starts_with('='))
-            };
-            let mut inside: Vec<&str> = lines[start + 1..end]
-                .iter()
-                .copied()
-                .filter(|line| !is(line, "command") && !is(line, "args"))
-                .collect();
-            if !inside
-                .iter()
-                .any(|line| is(line, "default_tools_approval_mode"))
-            {
-                inside.insert(0, CODEX_APPROVE);
-            }
-            updated = lines[..=start].to_vec();
-            updated.extend(inside);
-            updated.extend([command.as_str(), args]);
-        } else {
-            // The server of v1, at an URL.
-            updated = lines[..start].to_vec();
-            updated.extend(table);
-        }
-        updated.extend(&lines[end..]);
-    } else {
-        updated = lines.clone();
-        if updated.last().is_some_and(|line| !line.trim().is_empty()) {
-            updated.push("");
-        }
-        updated.extend(table);
-    }
-    let mut result = updated.join("\n");
-    if header.is_none() || text.ends_with('\n') {
-        result.push('\n');
-    }
-    Some(keep_line_ends(Some(text), result))
 }
 
 /// Adds the server with `codex mcp add`: it can change a file that this installer cannot.
@@ -1401,10 +1342,7 @@ fn add_codex_server_with_program(
     report: &mut Report,
 ) -> Result<(), InstallError> {
     let Some(codex) = setup.runner.find("codex") else {
-        return Err(InstallError::Invalid(format!(
-            "{} sets the MCP servers in a form that the installer does not change",
-            config.display()
-        )));
+        return Err(codex_error(config, &CodexConfigError::Form));
     };
     let shim = setup.dirs.binary.display().to_string();
     setup.runner.run(&codex, &["mcp", "remove", "inband"]);
@@ -1417,7 +1355,18 @@ fn add_codex_server_with_program(
         )));
     }
     report.say("MCP server inband added: the shim");
-    approve_codex_tools(config, report)
+    // The file of Codex, now with the approval setting.
+    let text = read_optional(config)?.unwrap_or_default();
+    let updated = codex_config::with_server(&text, &setup.dirs.binary)
+        .map_err(|error| codex_error(config, &error))?;
+    if updated != text {
+        write_file(config, &updated, None)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn codex_error(path: &Path, error: &CodexConfigError) -> InstallError {
+    InstallError::Invalid(format!("{} {error}", path.display()))
 }
 
 /// Records the Codex configuration before `codex mcp add` changes it: Codex writes the file again
@@ -1432,81 +1381,11 @@ fn record_codex_config(data: &Path, path: &Path) -> Result<bool, InstallError> {
         return Ok(true);
     }
     record::forget_installed(data, path)?;
-    let ours = text.lines().any(is_codex_table) && text.contains("shim");
-    if ours {
+    if codex_config::has_our_server(&text) {
         return Ok(false);
     }
     record::write_backup(data, path, &text)?;
     Ok(true)
-}
-
-/// The header of the table of InBand in the Codex configuration.
-pub(crate) fn is_codex_table(line: &str) -> bool {
-    let line = line.trim();
-    line == CODEX_TABLE || line == "[mcp_servers.\"inband\"]"
-}
-
-/// Returns `true` for a line that sets the server `inband` without a table header.
-pub(crate) fn is_codex_key(line: &str) -> bool {
-    let line: String = line
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
-        .collect();
-    [
-        "inband={",
-        "inband.",
-        "mcp_servers.inband=",
-        "mcp_servers.inband.",
-        "mcp_servers={inband=",
-    ]
-    .iter()
-    .any(|start| line.starts_with(start))
-        || (line.starts_with("mcp_servers={") && line.contains(",inband="))
-}
-
-/// The line after the last setting of the table that starts at `start`. The blank lines and the
-/// comments before the next table belong to that table.
-pub(crate) fn codex_table_end(lines: &[&str], start: usize) -> usize {
-    let next = lines[start + 1..]
-        .iter()
-        .position(|line| line.trim_start().starts_with('['))
-        .map_or(lines.len(), |offset| start + 1 + offset);
-    lines[start..next]
-        .iter()
-        .rposition(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
-        .map_or(start + 1, |offset| start + offset + 1)
-}
-
-/// Lets Codex call the InBand tools without a confirmation prompt.
-///
-/// A wake can start a Codex session in the background, where nobody can confirm a call: the session
-/// would never read its mail. The daemon checks the session of each call, whatever the approval.
-fn approve_codex_tools(path: &Path, report: &mut Report) -> Result<(), InstallError> {
-    let Some(text) = read_optional(path)? else {
-        return Ok(());
-    };
-    let mut lines: Vec<&str> = text.lines().collect();
-    let Some(start) = lines.iter().position(|line| line.trim() == CODEX_TABLE) else {
-        return Ok(());
-    };
-    let end = lines[start + 1..]
-        .iter()
-        .position(|line| line.trim_start().starts_with('['))
-        .map_or(lines.len(), |offset| start + 1 + offset);
-    if lines[start + 1..end]
-        .iter()
-        .any(|line| line.trim_start().starts_with("default_tools_approval_mode"))
-    {
-        return Ok(());
-    }
-    lines.insert(start + 1, CODEX_APPROVE);
-    let mut updated = lines.join("\n");
-    if text.ends_with('\n') {
-        updated.push('\n');
-    }
-    write_file(path, &keep_line_ends(Some(&text), updated), None)?;
-    report.say("the InBand tools run without approval prompts");
-    Ok(())
 }
 
 /// Writes the `OpenCode` plugin, with the path of the binary in it, and the commands. Then removes

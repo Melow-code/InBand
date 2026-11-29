@@ -12,11 +12,11 @@ use serde_json::Value;
 
 use crate::agents::claude_config;
 use crate::assets::{ClientDirs, is_written_by_inband};
+use crate::codex_config::{self, CodexConfigError};
 use crate::config::EnvMap;
 use crate::install::{
-    InstallError, Report, Runner, codex_table_end, data_dir, has_v1_hook, io_error, is_codex_key,
-    is_codex_table, is_our_hook, json_text, keep_line_ends, package_binary, read_json,
-    read_optional, remove_hooks, write_file,
+    InstallError, Report, Runner, codex_error, data_dir, has_v1_hook, io_error, is_our_hook,
+    json_text, package_binary, read_json, read_optional, remove_hooks, write_file,
 };
 use crate::record;
 use crate::service::{
@@ -229,7 +229,7 @@ fn without_empty_hooks(value: &Value) -> Value {
 fn remove_backup(data: &Path, path: &Path, report: &mut Report) -> Result<(), InstallError> {
     let copy = record::backup_path(data, path)?;
     if let Some(text) = record::backup(data, path)? {
-        let v1 = has_v1_hook(&text) || text.lines().any(is_codex_table);
+        let v1 = has_v1_hook(&text) || codex_config::has_any_server(&text);
         if v1 {
             report.say(format!(
                 "kept {}: the configuration of InBand v1",
@@ -373,10 +373,8 @@ fn remove_codex_server(
         report.say("no MCP server inband");
         return remove_backup(data, path, report);
     };
-    let lines: Vec<&str> = text.lines().collect();
-    let header = lines.iter().position(|line| is_codex_table(line));
     let original = if record::is_as_installed(data, path, &text)? {
-        record::backup(data, path)?.filter(|text| !text.lines().any(is_codex_table))
+        record::backup(data, path)?.filter(|text| !codex_config::has_any_server(text))
     } else {
         None
     };
@@ -386,75 +384,39 @@ fn remove_codex_server(
             "MCP server inband removed, {} is as before the install",
             path.display()
         ));
-    } else if let Some(start) = header {
-        let end = codex_table_end(&lines, start);
-        if lines[start..end]
-            .iter()
-            .any(|line| line.contains("\"shim\""))
-        {
-            let mut kept = without_codex_tables(&lines).join("\n");
-            if text.ends_with('\n') && !kept.is_empty() {
-                kept.push('\n');
-            }
-            if kept.trim().is_empty() && record::is_created(data, path)? {
-                remove_file(path).map_err(io_error(path))?;
-            } else {
-                write_file(path, &keep_line_ends(Some(&text), kept), None)?;
-            }
-            report.say(format!("MCP server inband removed from {}", path.display()));
-        } else {
-            report.say("the MCP server inband does not run the shim, left untouched");
-        }
-    } else if text.lines().any(is_codex_key) && text.contains("\"shim\"") {
-        // Codex keeps the servers of some users in another form, for example an inline table.
-        let Some(codex) = runner.find("codex") else {
-            report.fail(format!(
-                "{} names inband in a form that this command does not change: remove it there",
-                path.display()
-            ));
-            return Ok(());
-        };
-        let (ok, output) = runner.run(&codex, &["mcp", "remove", "inband"]);
-        if ok {
+        return remove_backup(data, path, report);
+    }
+    match codex_config::without_server(&text) {
+        Ok(Some(kept)) if kept.trim().is_empty() && record::is_created(data, path)? => {
+            remove_file(path).map_err(io_error(path))?;
             report.say("MCP server inband removed");
-        } else {
-            report.fail(format!("codex mcp remove inband failed: {}", output.trim()));
-            return Ok(());
         }
-    } else {
-        report.say("no MCP server inband");
+        Ok(Some(kept)) => {
+            write_file(path, &kept, None)?;
+            report.say(format!("MCP server inband removed from {}", path.display()));
+        }
+        Ok(None) => report.say(if codex_config::has_any_server(&text) {
+            "the MCP server inband does not run the shim, left untouched"
+        } else {
+            "no MCP server inband"
+        }),
+        // The program of Codex can change a form that this command does not.
+        Err(error) => {
+            let Some(codex) = runner
+                .find("codex")
+                .filter(|_| error == CodexConfigError::Form)
+            else {
+                return Err(codex_error(path, &error));
+            };
+            let (ok, output) = runner.run(&codex, &["mcp", "remove", "inband"]);
+            if !ok {
+                report.fail(format!("codex mcp remove inband failed: {}", output.trim()));
+                return Ok(());
+            }
+            report.say("MCP server inband removed");
+        }
     }
     remove_backup(data, path, report)
-}
-
-fn is_codex_part(line: &str) -> bool {
-    let line = line.trim();
-    is_codex_table(line)
-        || line.starts_with("[mcp_servers.inband.")
-        || line.starts_with("[mcp_servers.\"inband\".")
-}
-
-/// The lines without the tables of InBand. One blank line goes with each table.
-fn without_codex_tables<'a>(lines: &[&'a str]) -> Vec<&'a str> {
-    let mut kept: Vec<&str> = Vec::new();
-    let mut index = 0;
-    while index < lines.len() {
-        if !is_codex_part(lines[index]) {
-            kept.push(lines[index]);
-            index += 1;
-            continue;
-        }
-        index = codex_table_end(lines, index);
-        let blank = |line: Option<&&str>| line.is_none_or(|line| line.trim().is_empty());
-        if blank(lines.get(index)) {
-            if kept.is_empty() {
-                index += 1;
-            } else if blank(kept.last()) {
-                kept.pop();
-            }
-        }
-    }
-    kept
 }
 
 /// Removes a file. A missing file is not an error. Windows can hold a file for a moment after its
