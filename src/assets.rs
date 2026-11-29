@@ -24,6 +24,9 @@ const OPENCODE_COMMANDS: [&str; 3] = [
     include_str!("../assets/opencode/command/solo.md"),
 ];
 const OPENCODE_PLUGIN: &str = include_str!("../assets/opencode/inband.js");
+/// The prompt of the `OpenCode` commands up to 2.1.0.
+const OLD_OPENCODE_PROMPT: &str =
+    "The InBand plugin runs this command. Its result replaces this text. $ARGUMENTS";
 /// The line of the plugin that names the binary. The installer puts the full path in it.
 const PLUGIN_BIN_LINE: &str = "process.env.INBAND_BIN || \"inband\"";
 
@@ -49,12 +52,15 @@ const V1_COMMAND_STARTS: [&str; 2] = [
 /// such a file has. A file of the user that names InBand, or quotes a part of the line, has none.
 #[must_use]
 pub fn is_written_by_inband(text: &str) -> bool {
-    // The last line of a command is its prompt. Each version of v2 wrote the same prompts.
+    // The last line of a command is its prompt.
     let prompts = CLAUDE_COMMANDS
         .iter()
         .chain(&OPENCODE_COMMANDS)
         .filter_map(|command| command.lines().last());
-    let marks: Vec<&str> = prompts.chain(PLUGIN_MARKS).collect();
+    let marks: Vec<&str> = prompts
+        .chain(PLUGIN_MARKS)
+        .chain([OLD_OPENCODE_PROMPT])
+        .collect();
     has_line(text, &marks)
 }
 

@@ -72,6 +72,18 @@ pub fn process_info(id: u32) -> Option<ProcessInfo> {
     Some(ProcessInfo { args, env })
 }
 
+/// Returns the command lines of the processes that this user can read, the program first.
+#[must_use]
+pub fn command_lines() -> Vec<Vec<String>> {
+    process::command_lines()
+}
+
+/// Returns `true` when a process with this id runs.
+#[must_use]
+pub fn is_process(id: u32) -> bool {
+    process::exists(id)
+}
+
 /// The install layouts: where the binary and the data go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum System {

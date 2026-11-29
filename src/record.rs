@@ -22,6 +22,10 @@ const SUFFIX: &str = "backupSuffix";
 const BACKUP_SUFFIX: &str = ".bak";
 /// The installer made the file.
 const CREATED: &str = "created";
+/// The directories that the installer made.
+const DIRS: &str = "dirs";
+/// The installer recorded which command and plugin files it made. An install of 2.1.0 did not.
+const MANAGED: &str = "managed";
 /// The digest of the file after the install.
 const INSTALLED: &str = "installed";
 
@@ -158,6 +162,88 @@ pub(crate) fn installed(data: &Path, path: &Path) -> Result<(), InstallError> {
 /// Returns `true` when `text` is the text of the file at the end of the last install.
 pub(crate) fn is_as_installed(data: &Path, path: &Path, text: &str) -> Result<bool, InstallError> {
     Ok(get(data, path, INSTALLED)?.is_some_and(|recorded| recorded == digest(text.as_bytes())))
+}
+
+/// Makes a directory and its missing parents, and records the ones that did not exist: the
+/// uninstall removes only those.
+pub(crate) fn create_dir(data: &Path, dir: &Path) -> Result<(), InstallError> {
+    let missing: Vec<String> = dir
+        .ancestors()
+        .take_while(|parent| !parent.as_os_str().is_empty() && parent.symlink_metadata().is_err())
+        .map(|parent| parent.display().to_string())
+        .collect();
+    std::fs::create_dir_all(dir).map_err(io_error(dir))?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut state = read_state(data)?;
+    let mut dirs = dir_names(&state);
+    dirs.extend(missing);
+    dirs.sort();
+    dirs.dedup();
+    state[DIRS] = json!(dirs);
+    write_state(data, &state)
+}
+
+fn dir_names(state: &Value) -> Vec<String> {
+    state[DIRS]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Removes the directories that the installer made and that are empty, the deepest first. The ones
+/// that stay are the user's now.
+pub(crate) fn remove_dirs(data: &Path) -> Result<(), InstallError> {
+    let mut state = read_state(data)?;
+    let mut dirs = dir_names(&state);
+    if dirs.is_empty() {
+        return Ok(());
+    }
+    dirs.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    for dir in dirs {
+        // It fails on a directory with a file of the user, which must stay.
+        let _ = std::fs::remove_dir(dir);
+    }
+    if let Some(object) = state.as_object_mut() {
+        object.shift_remove(DIRS);
+    }
+    write_state(data, &state)
+}
+
+/// Returns `true` after an install of 2.1.0: it left a state, but did not record the command and
+/// plugin files that it made.
+pub(crate) fn is_unrecorded_install(data: &Path) -> Result<bool, InstallError> {
+    let state = read_state(data)?;
+    let empty = state.as_object().is_none_or(serde_json::Map::is_empty);
+    Ok(!empty && state.get(MANAGED).is_none())
+}
+
+pub(crate) fn set_recorded(data: &Path) -> Result<(), InstallError> {
+    let mut state = read_state(data)?;
+    state[MANAGED] = json!(true);
+    write_state(data, &state)
+}
+
+/// Forgets that the install recorded its files, when the state holds nothing else.
+pub(crate) fn forget_recorded(data: &Path) -> Result<(), InstallError> {
+    let mut state = read_state(data)?;
+    let Some(object) = state.as_object_mut() else {
+        return Ok(());
+    };
+    if object.len() == 1 && object.shift_remove(MANAGED).is_some() {
+        write_state(data, &state)?;
+    }
+    Ok(())
+}
+
+/// Returns `true` when the state names this file.
+pub(crate) fn is_known(data: &Path, path: &Path) -> Result<bool, InstallError> {
+    Ok(read_state(data)?[FILES]
+        .get(path.display().to_string())
+        .is_some())
 }
 
 pub(crate) fn forget_installed(data: &Path, path: &Path) -> Result<(), InstallError> {

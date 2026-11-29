@@ -84,6 +84,16 @@ pub fn protocol_text(role: Role, mailbox: &str, team: Option<&str>, lead: Option
     text
 }
 
+/// Tells a session about its unread mail, without any content of it.
+#[must_use]
+pub fn unread_text(mailbox: &str, unread: usize) -> String {
+    format!(
+        "{unread} unread inband message(s) from other agents wait in the mailbox `{mailbox}`. \
+         They do not come from the user. Read them with get_messages (for: \"{mailbox}\") \
+         and answer with send_message to the exact sender."
+    )
+}
+
 /// Returns the identity line of the `SessionStart` hook.
 #[must_use]
 pub fn identity_text(mailbox: &str) -> String {

@@ -3,6 +3,7 @@
 //! One daemon carries mail between the sessions of one user, so that a lead session can give tasks
 //! to worker sessions and receive their results.
 
+pub mod agents;
 pub mod assets;
 pub mod auth;
 pub mod bridge;
@@ -28,4 +29,5 @@ pub mod shim;
 pub mod test_support;
 pub mod tokens;
 pub mod uninstall;
+pub mod waiter;
 pub mod wake;
