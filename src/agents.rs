@@ -15,12 +15,14 @@ use std::time::SystemTime;
 use serde_json::{Value, json};
 
 use crate::assets::ClientDirs;
+use crate::claude_hooks::{self, Form};
 use crate::codex_config;
 use crate::config::EnvMap;
 use crate::install::{
-    InstallError, Report, Runner, client_present, codex_error, data_dir, hook_events,
+    InstallError, Report, Runner, client_present, codex_error, codex_events, data_dir,
     install_claude, install_codex, install_opencode, read_json, read_optional,
 };
+use crate::platform;
 
 /// Receives the events of an install.
 pub type EventSink = Box<dyn Fn(&Value)>;
@@ -165,9 +167,43 @@ pub(crate) struct Setup<'a> {
     /// The installed binary first, then the one of the previous install.
     pub binaries: &'a [std::path::PathBuf],
     pub runner: &'a dyn Runner,
+    /// See [`Setup::claude_form`].
+    pub form: std::cell::OnceCell<Result<Form, String>>,
 }
 
 impl Setup<'_> {
+    /// The form of the hooks that the Claude Code of this machine runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when it runs none.
+    pub(crate) fn claude_form(&self) -> Result<Form, InstallError> {
+        let form = self.form.get_or_init(|| {
+            let version = self
+                .runner
+                .find(Agent::Claude.id())
+                .map(|program| self.runner.run(&program, &["--version"]))
+                .filter(|(ok, _)| *ok)
+                .map(|(_, text)| text);
+            let client = claude_hooks::Client {
+                system: platform::SYSTEM,
+                version: version.as_deref(),
+                git_bash: self.has_git_bash(),
+            };
+            Form::choose(&self.dirs.binary, &client)
+        });
+        form.clone().map_err(InstallError::Invalid)
+    }
+
+    /// Claude Code finds Git Bash by `git`, by a variable, or in its usual place.
+    fn has_git_bash(&self) -> bool {
+        let variable = |name: &str| self.env.get(name).filter(|value| !value.is_empty());
+        self.runner.find("git").is_some()
+            || variable("CLAUDE_CODE_GIT_BASH_PATH").is_some()
+            || variable("ProgramFiles")
+                .is_some_and(|dir| Path::new(dir).join(r"Git\bin\bash.exe").is_file())
+    }
+
     /// Connects one agent, and checks the result. `updated`: another version of InBand was
     /// installed, so a session that runs has the old one.
     pub(crate) fn agent(&self, agent: Agent, updated: bool, report: &mut Report) -> AgentReport {
@@ -221,7 +257,8 @@ impl Setup<'_> {
     fn check_claude(&self) -> Result<(), InstallError> {
         let path = self.dirs.claude.join("settings.json");
         let (_, settings) = read_json(&path)?;
-        self.check_hooks(&path, &settings, Agent::Claude)?;
+        let events = self.claude_form()?.events(&self.dirs.binary);
+        check_hooks(&path, &settings, events)?;
         let path = claude_config(self.home, self.env);
         let (_, config) = read_json(&path)?;
         if is_claude_server(&config["mcpServers"]["inband"], &self.dirs.binary) {
@@ -236,7 +273,7 @@ impl Setup<'_> {
     fn check_codex(&self, changed: bool) -> Result<AgentState, InstallError> {
         let path = self.dirs.codex.join("hooks.json");
         let (_, hooks) = read_json(&path)?;
-        self.check_hooks(&path, &hooks, Agent::Codex)?;
+        check_hooks(&path, &hooks, codex_events(&self.dirs.binary))?;
         let config = self.dirs.codex.join("config.toml");
         let text = read_optional(&config)?.unwrap_or_default();
         if !codex_config::has_server(&text, &self.dirs.binary)
@@ -267,22 +304,26 @@ impl Setup<'_> {
         }
         Ok(())
     }
+}
 
-    fn check_hooks(&self, path: &Path, text: &Value, agent: Agent) -> Result<(), InstallError> {
-        for (event, hook) in hook_events(agent, &self.dirs.binary) {
-            let found = text["hooks"][event]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|group| group["hooks"].as_array())
-                .flatten()
-                .any(|other| *other == hook);
-            if !found {
-                return Err(not_there(&format!("hook {event}"), path));
-            }
+fn check_hooks(
+    path: &Path,
+    text: &Value,
+    events: Vec<(&'static str, Value)>,
+) -> Result<(), InstallError> {
+    for (event, hook) in events {
+        let found = text["hooks"][event]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|group| group["hooks"].as_array())
+            .flatten()
+            .any(|other| *other == hook);
+        if !found {
+            return Err(not_there(&format!("hook {event}"), path));
         }
-        Ok(())
     }
+    Ok(())
 }
 
 fn not_there(what: &str, path: &Path) -> InstallError {

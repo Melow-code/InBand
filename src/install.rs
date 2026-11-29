@@ -59,8 +59,6 @@ const V1_CODEX_MESSAGES: [&str; 4] = [
     "Registering the agent-bridge mailbox",
     "Checking the agent-bridge mailbox",
 ];
-/// The longest wait of a hook for mail, in seconds. The wait ends earlier, with its session.
-const WAIT_TIMEOUT: u64 = 86_400;
 /// The port of the daemon when `config.json` names none.
 pub(crate) const DEFAULT_PORT: u16 = 7447;
 
@@ -346,6 +344,7 @@ pub fn install_into(
         data: &data,
         binaries: &binaries,
         runner,
+        form: std::cell::OnceCell::new(),
     };
     for agent in Agent::ALL {
         let done = setup.agent(agent, updated, report);
@@ -634,29 +633,6 @@ fn hook_text(hook: &Value) -> Option<String> {
     let args: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
     let program = platform::shell_quote(Path::new(command));
     Some(format!("{program} {}", args.join(" ")))
-}
-
-/// Adds the program of a Claude Code hook to `hook`.
-///
-/// On Windows, Claude Code runs a hook in Git Bash, or in PowerShell when Git is not installed. In
-/// PowerShell, a quoted path is a text and not a command. A path without quotes is a command in
-/// both. A path that needs quotes goes in the exec form, which has no shell and which Claude Code
-/// has since 2.1.139.
-fn set_claude_command(hook: &mut Value, binary: &Path, system: platform::System) {
-    if system == platform::System::Unix {
-        hook["command"] = json!(hook_command(binary, "claude"));
-        return;
-    }
-    let path = binary.display().to_string().replace('\\', "/");
-    if path
-        .chars()
-        .all(|c| c.is_alphanumeric() || ":/._-~".contains(c))
-    {
-        hook["command"] = json!(format!("{path} hook claude"));
-    } else {
-        hook["command"] = json!(path);
-        hook["args"] = json!(["hook", "claude"]);
-    }
 }
 
 /// The hook command that the installer writes.
@@ -1141,24 +1117,9 @@ fn say_backup(data: &Path, path: &Path, report: &mut Report) -> Result<(), Insta
     Ok(())
 }
 
-/// The hooks of an agent: the events, and the hook that the installer writes for each.
-pub(crate) fn hook_events(agent: Agent, binary: &Path) -> Vec<(&'static str, Value)> {
-    let usual = |timeout: u64| {
-        let mut hook = json!({ "type": "command", "command": "" });
-        set_claude_command(&mut hook, binary, platform::SYSTEM);
-        hook["timeout"] = json!(timeout);
-        hook
-    };
-    // It runs in the background, waits for mail, and wakes the idle session, see `waiter`. A Claude
-    // Code that does not know `asyncRewake` still knows `async`. Without an own argument: an older
-    // InBand would end with code 2 on it, which wakes the session again and again.
-    let wait = || {
-        let mut hook = usual(WAIT_TIMEOUT);
-        hook["async"] = json!(true);
-        hook["asyncRewake"] = json!(true);
-        hook
-    };
-    let codex = |message: &str| {
+/// The hooks of Codex: the events, and the hook that the installer writes for each.
+pub(crate) fn codex_events(binary: &Path) -> Vec<(&'static str, Value)> {
+    let hook = |message: &str| {
         json!({
             "type": "command",
             "command": hook_command(binary, "codex"),
@@ -1166,24 +1127,14 @@ pub(crate) fn hook_events(agent: Agent, binary: &Path) -> Vec<(&'static str, Val
             "timeout": 5,
         })
     };
-    match agent {
-        Agent::Claude => vec![
-            ("SessionStart", usual(10)),
-            ("UserPromptSubmit", usual(10)),
-            ("PostToolUse", usual(5)),
-            ("Stop", wait()),
-            ("SessionEnd", usual(5)),
-        ],
-        Agent::Codex => vec![
-            ("SessionStart", codex("Registering the inband mailbox")),
-            (
-                "UserPromptSubmit",
-                codex("Checking for an inband team command"),
-            ),
-            ("Stop", codex("Checking the inband mailbox")),
-        ],
-        Agent::Opencode => Vec::new(),
-    }
+    vec![
+        ("SessionStart", hook("Registering the inband mailbox")),
+        (
+            "UserPromptSubmit",
+            hook("Checking for an inband team command"),
+        ),
+        ("Stop", hook("Checking the inband mailbox")),
+    ]
 }
 
 /// Writes the Claude Code hooks and commands, and replaces the v1 MCP servers with the shim. v1
@@ -1193,7 +1144,8 @@ pub(crate) fn install_claude(setup: &Setup<'_>, report: &mut Report) -> Result<b
     let (dir, binary, data) = (&setup.dirs.claude, &setup.dirs.binary, setup.data);
     let settings_path = dir.join("settings.json");
     let (before, mut settings) = read_json(&settings_path)?;
-    let events = hook_events(Agent::Claude, binary);
+    let form = setup.claude_form()?;
+    let events = form.events(binary);
     let is_ours = |command: &str| is_our_hook(command, "claude", setup.binaries);
     let removed = set_hooks(&mut settings, &events, |hook| {
         hook_text(hook).is_some_and(|command| is_ours(&command) || is_v1_claude_hook(&command))
@@ -1205,6 +1157,11 @@ pub(crate) fn install_claude(setup: &Setup<'_>, report: &mut Report) -> Result<b
     ));
     if hooks_changed {
         say_backup(data, &settings_path, report)?;
+    }
+    if !form.waits {
+        report
+            .todo
+            .push("Update Claude Code: this version cannot wake an idle session".to_owned());
     }
     let hooks_dir = dir.join("hooks");
     for name in V1_HOOK_FILES {
@@ -1367,7 +1324,7 @@ pub(crate) fn install_codex(setup: &Setup<'_>, report: &mut Report) -> Result<bo
     let (dir, binary, data) = (&setup.dirs.codex, &setup.dirs.binary, setup.data);
     let hooks_path = dir.join("hooks.json");
     let (before, mut hooks) = read_json(&hooks_path)?;
-    let events = hook_events(Agent::Codex, binary);
+    let events = codex_events(binary);
     let is_ours = |command: &str| is_our_hook(command, "codex", setup.binaries);
     let removed = set_hooks(&mut hooks, &events, |hook| {
         hook_text(hook).as_deref().is_some_and(is_ours) || is_v1_codex_hook(hook)

@@ -7,6 +7,7 @@ pub mod agents;
 pub mod assets;
 pub mod auth;
 pub mod bridge;
+mod claude_hooks;
 pub mod client;
 mod codex_config;
 pub mod codex_session;

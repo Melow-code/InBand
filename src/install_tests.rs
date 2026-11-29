@@ -42,9 +42,13 @@ fn commands(settings: &Value, event: &str) -> Vec<String> {
 
 /// The command of the Claude Code hooks, with the quotes of this system.
 fn claude_command(binary: &Path) -> String {
-    let mut hook = json!({});
-    set_claude_command(&mut hook, binary, platform::SYSTEM);
-    hook_text(&hook).unwrap()
+    let client = crate::claude_hooks::Client {
+        system: platform::SYSTEM,
+        version: None,
+        git_bash: false,
+    };
+    let form = crate::claude_hooks::Form::choose(binary, &client).unwrap();
+    hook_text(&form.events(binary)[0].1).unwrap()
 }
 
 /// The data directory of the install under test. The environment of the tests has no
@@ -1070,31 +1074,41 @@ fn without_a_service_a_running_daemon_is_not_restarted_and_the_user_knows() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// The hook runs in Git Bash and in PowerShell: a path without quotes is a command in both, and the
-/// exec form needs no shell.
+/// The exec form of a hook is ours too.
 #[test]
-fn a_claude_hook_on_windows_needs_no_shell_quotes() {
-    let hook = |path: &str| {
-        let mut hook = json!({});
-        set_claude_command(&mut hook, Path::new(path), platform::System::Windows);
-        hook
-    };
-    assert_eq!(
-        hook(r"C:\Users\Zoé\inband.exe"),
-        json!({ "command": "C:/Users/Zoé/inband.exe hook claude" })
-    );
-    let spaces = hook(r"C:\Users\A B\inband.exe");
-    assert_eq!(
-        spaces,
-        json!({ "command": "C:/Users/A B/inband.exe", "args": ["hook", "claude"] })
-    );
-    let text = hook_text(&spaces).unwrap();
+fn the_exec_form_is_known() {
+    let hook = json!({ "command": "C:/Users/A B/inband.exe", "args": ["hook", "claude"] });
+    let text = hook_text(&hook).unwrap();
     assert!(is_our_hook(&text, "claude", &[]), "{text}");
     assert!(is_our_hook(
         "C:/Users/Zoé/inband.exe hook claude",
         "claude",
         &[]
     ));
+}
+
+/// An old Claude Code gets no hook that it runs wrong.
+#[test]
+fn the_hooks_follow_the_version_of_claude_code() {
+    let home = home("claude-version");
+    let runner = FakeRunner::new(&["claude"]);
+    runner.reply("--version", true, "2.1.200 (Claude Code)\n");
+    let report = install(&options(&home, false), &runner).unwrap();
+    let path = home.join(".claude/settings.json");
+    assert!(json_file(&path)["hooks"].get("Stop").is_none());
+    assert_eq!(report.agents[0].state.as_str(), "ready");
+    assert!(
+        report
+            .todo
+            .iter()
+            .any(|item| item.contains("Update Claude Code"))
+    );
+    // After its update, a new install adds the waiting hook.
+    let runner = FakeRunner::new(&["claude"]);
+    runner.reply("--version", true, "2.1.332 (Claude Code)\n");
+    install(&options(&home, false), &runner).unwrap();
+    assert_eq!(commands(&json_file(&path), "Stop").len(), 1);
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 /// `inband install --json` gives the events as they happen.
