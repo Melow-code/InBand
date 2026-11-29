@@ -1,6 +1,6 @@
 //! The window: shows the [`Model`], and runs the [`engine`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -11,6 +11,7 @@ use slint::winit_030::WinitWindowAccessor as _;
 use slint::{ComponentHandle as _, ModelRc, SharedString, VecModel};
 
 use crate::engine::{self, Logs, Message};
+use crate::fit::{self, Area};
 use crate::model::{Model, Phase, Plug};
 use crate::texts::{self, Language};
 
@@ -22,6 +23,8 @@ use ui::Row;
 pub use ui::SetupWindow;
 
 const TICK: Duration = Duration::from_millis(30);
+/// The window settles after the last move or change of its screen.
+const SETTLE: Duration = Duration::from_millis(250);
 /// The shortest time between two steps that the window shows: a plug needs it to move. With three
 /// agents, the steps take under 4 s together, whatever the speed of the install.
 const STEP: Duration = Duration::from_millis(340);
@@ -118,6 +121,8 @@ fn open(
         app.borrow_mut().language = language;
     }
     show(&app.borrow(), &window);
+    #[cfg(feature = "preview")]
+    crate::preview::write_names(&app.borrow().model, app.borrow().language);
     connect(&app, &window);
 
     let timer = slint::Timer::default();
@@ -128,7 +133,7 @@ fn open(
         }
     });
     window.show()?;
-    center(&window);
+    keep_in_place(&window);
     slint::run_event_loop_until_quit()?;
     Ok(())
 }
@@ -138,20 +143,84 @@ fn system_language() -> Option<Language> {
     sys_locale::get_locale().and_then(|name| Language::of(&name))
 }
 
-/// Puts the window in the middle of the screen.
-fn center(window: &SetupWindow) {
-    window.window().with_winit_window(|winit| {
-        if let Some(monitor) = winit.current_monitor() {
-            let (screen, own) = (monitor.size(), winit.outer_size());
-            let middle =
-                |screen: u32, own: u32| i32::try_from(screen.saturating_sub(own) / 2).unwrap_or(0);
-            let origin = monitor.position();
-            winit.set_outer_position(slint::winit_030::winit::dpi::PhysicalPosition::new(
-                origin.x + middle(screen.width, own.width),
-                origin.y + middle(screen.height, own.height),
-            ));
+/// Where the window was put the last time: the work area and the scale.
+type Place = Rc<Cell<Option<(Area, f64)>>>;
+
+/// Keeps the window inside the work area of its screen, also when the scale or the screen changes.
+fn keep_in_place(window: &SetupWindow) {
+    let place: Place = Rc::default();
+    put(window, &place);
+    let timer = Rc::new(slint::Timer::default());
+    let weak = window.as_weak();
+    window.window().on_winit_window_event(move |_, event| {
+        use slint::winit_030::winit::event::WindowEvent;
+        if matches!(
+            event,
+            WindowEvent::Moved(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::Focused(true)
+        ) {
+            // After the move of the user ended, and not inside the event.
+            let (weak, place) = (weak.clone(), Rc::clone(&place));
+            timer.start(slint::TimerMode::SingleShot, SETTLE, move || {
+                if let Some(window) = weak.upgrade() {
+                    put(&window, &place);
+                }
+            });
         }
+        slint::winit_030::EventResult::Propagate
     });
+}
+
+/// Gives the window its size for the screen, and puts it in the middle when it is not inside. A
+/// window that the user moved on the same screen stays where it is.
+fn put(window: &SetupWindow, place: &Place) {
+    let scale = f64::from(window.window().scale_factor());
+    let moved = window.window().with_winit_window(|winit| {
+        let work = winit.current_monitor().map(|monitor| work_area(&monitor))?;
+        if place.get() == Some((work, scale)) {
+            return None;
+        }
+        let first = place.replace(Some((work, scale))).is_none();
+        let target = fit::centered(work, scale);
+        let here = winit.outer_position().ok().map(|position| Area {
+            x: position.x,
+            y: position.y,
+            ..target
+        });
+        if first || !here.is_some_and(|here| work.contains(&here)) {
+            let position = slint::winit_030::winit::dpi::PhysicalPosition::new(target.x, target.y);
+            winit.set_outer_position(position);
+        }
+        Some(work)
+    });
+    if let Some(Some(work)) = moved {
+        set_zoom(window, fit::zoom(work, scale));
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, reason = "a number from 0.4 to 1")]
+fn set_zoom(window: &SetupWindow, zoom: f64) {
+    window.set_zoom(zoom as f32);
+}
+
+/// The part of a screen that is free for windows.
+fn work_area(monitor: &slint::winit_030::winit::monitor::MonitorHandle) -> Area {
+    #[cfg(windows)]
+    {
+        use slint::winit_030::winit::platform::windows::MonitorHandleExtWindows as _;
+        if let Some(area) = crate::windows::work_area(monitor.hmonitor()) {
+            return area;
+        }
+    }
+    let (origin, size) = (monitor.position(), monitor.size());
+    Area {
+        x: origin.x,
+        y: origin.y,
+        width: size.width,
+        height: size.height,
+    }
 }
 
 fn connect(app: &Rc<RefCell<App>>, window: &SetupWindow) {

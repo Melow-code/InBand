@@ -52,13 +52,21 @@ function Wait-Window($process) {
   }
   throw 'no window'
 }
-# Saves the window. Fails when the picture is not of the window: another size, or without content.
+# Saves the window. Fails when the picture is not of the window: another size, or without content, and
+# when the window is not fully inside the work area of its screen, without the taskbar.
 function Save-Window($handle, $file, $scale = 1) {
   $rect = New-Object Native+Rect
   [Native]::GetWindowRect($handle, [ref]$rect) | Out-Null
   $size = New-Object Drawing.Size ($rect.R - $rect.L), ($rect.B - $rect.T)
-  if ($size.Width -ne [int](860 * $scale) -or $size.Height -ne [int](540 * $scale)) {
-    throw "$file is $($size.Width)x$($size.Height)"
+  $work = [System.Windows.Forms.Screen]::FromHandle($handle).WorkingArea
+  if ($rect.L -lt $work.Left -or $rect.T -lt $work.Top -or $rect.R -gt $work.Right -or $rect.B -gt $work.Bottom) {
+    throw "$file is not inside the work area $work`: $($rect.L),$($rect.T) to $($rect.R),$($rect.B)"
+  }
+  # As setup/src/fit.rs: 860x540, smaller when the work area has no room for it and a margin of 16.
+  $zoom = [Math]::Min(1, [Math]::Min(($work.Width / $scale - 32) / 860, ($work.Height / $scale - 32) / 540))
+  $width = 860 * $scale * $zoom; $height = 540 * $scale * $zoom
+  if ([Math]::Abs($size.Width - $width) -gt 2 -or [Math]::Abs($size.Height - $height) -gt 2) {
+    throw "$file is $($size.Width)x$($size.Height), not ${width}x$height"
   }
   $bitmap = New-Object Drawing.Bitmap $size.Width, $size.Height
   $graphics = [Drawing.Graphics]::FromImage($bitmap)
@@ -84,3 +92,31 @@ function Get-Names($handle) {
   }
 }
 [System.Windows.Forms.Cursor]::Position = New-Object Drawing.Point 2, 2
+# Compares the tree of UI Automation with the names that the window must have. $names has one
+# `kind: name` on each line, the controls in the order of the keyboard.
+function Assert-Names($handle, $names, $state) {
+  $found = @(Get-Names $handle)
+  foreach ($name in $names) {
+    if ($found -notcontains $name.Replace('\n', "`n")) { $found; throw "$state`: no `"$name`"" }
+  }
+  $extra = $found | Where-Object { $_ -match '^(Button|CheckBox|Image): ' -and $names -notcontains $_ }
+  if ($extra) { throw "$state`: not expected: $extra" }
+  # The controls of the window itself are not in the order of the keyboard, as in other windows.
+  $own = @($names | Where-Object { $_ -match '^Button: ' } | Select-Object -Last 2)
+  $controls = @($names | Where-Object { $_ -match '^(Button|CheckBox): ' -and $own -notcontains $_ })
+  if (-not $controls) { return }
+  # The first button has the focus. The check box is before it, so it comes last.
+  $order = @($controls -match '^Button') + @($controls -match '^CheckBox')
+  [Native]::SetForegroundWindow($handle) | Out-Null
+  for ($i = 0; $i -le $order.Count; $i++) {
+    $expected = $order[$i % $order.Count]
+    for ($try = 0; $try -lt 20; $try++) {
+      $focused = [Windows.Automation.AutomationElement]::FocusedElement.Current
+      $now = "$($focused.ControlType.ProgrammaticName -replace 'ControlType.', ''): $($focused.Name)"
+      if ($now -eq $expected) { break }
+      Start-Sleep -Milliseconds 50
+    }
+    if ($now -ne $expected) { throw "$state`: the focus is on `"$now`", not on `"$expected`"" }
+    if ($i -lt $order.Count) { [System.Windows.Forms.SendKeys]::SendWait('{TAB}') }
+  }
+}

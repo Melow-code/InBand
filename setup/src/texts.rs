@@ -60,6 +60,30 @@ pub fn window_buttons(language: Language) -> (String, String) {
     )
 }
 
+/// The names that the window has for a screen reader, in the order of the keyboard for the controls:
+/// the kind and the name.
+#[cfg_attr(not(feature = "preview"), allow(dead_code))]
+#[must_use]
+pub fn names(language: Language, model: &Model) -> Vec<(&'static str, String)> {
+    let texts = texts(language, model);
+    let mut names = vec![("Text", texts.title)];
+    names.push(("Text", texts.body));
+    for (title, text) in texts.rows {
+        names.extend([("Text", title), ("Text", text)]);
+    }
+    names.push(("CheckBox", texts.check));
+    for button in [texts.primary, texts.secondary, texts.details] {
+        names.push(("Button", button));
+    }
+    for agent in &model.agents {
+        names.push(("Image", label(language, agent)));
+    }
+    let (minimize, close) = window_buttons(language);
+    names.extend([("Button", minimize), ("Button", close)]);
+    names.retain(|(_, name)| !name.is_empty());
+    names
+}
+
 /// What the screen reader says for an agent.
 #[must_use]
 pub fn label(language: Language, agent: &Agent) -> String {
@@ -329,7 +353,7 @@ pub fn texts(language: Language, model: &Model) -> Texts {
             failed(language, model, failure)
         }
         Phase::Refused => Texts {
-            title: language.pick("Sans administrateur.", "No administrator."),
+            title: language.pick("Un simple double-clic.", "Just double-click."),
             body: language.pick(
                 "Lancez InBand-Setup par un double clic, sans droits d’administrateur.",
                 "Start InBand-Setup with a double click, without administrator rights.",
@@ -341,46 +365,5 @@ pub fn texts(language: Language, model: &Model) -> Texts {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_language_of_windows_is_followed() {
-        assert_eq!(Language::of("fr-CA"), Some(Language::French));
-        assert_eq!(Language::of("en_US"), Some(Language::English));
-        assert_eq!(Language::of("de-DE"), None);
-    }
-
-    #[test]
-    fn a_start_as_administrator_gets_one_sentence_and_no_way_on() {
-        let mut model = Model::new(true);
-        model.phase = Phase::Refused;
-        for language in [Language::French, Language::English] {
-            let texts = texts(language, &model);
-            assert_eq!(texts.body.matches('.').count(), 1);
-            assert!(texts.body.contains("InBand-Setup") && !texts.primary.is_empty());
-            assert_eq!((texts.secondary.as_str(), texts.details.as_str()), ("", ""));
-        }
-    }
-
-    #[test]
-    fn the_agents_with_the_same_state_share_a_row() {
-        let mut model = Model::new(true);
-        model.phase = Phase::Done;
-        for agent in &mut model.agents {
-            agent.plug = Plug::Ready;
-            agent.reopen = agent.id != "opencode";
-        }
-        let rows = texts(Language::French, &model).rows;
-        assert_eq!(
-            rows,
-            [
-                (
-                    "Claude Code, Codex".to_owned(),
-                    "Fermez-les, puis rouvrez-les.".to_owned()
-                ),
-                ("OpenCode".to_owned(), "Prêt".to_owned()),
-            ]
-        );
-    }
-}
+#[path = "texts_tests.rs"]
+mod tests;

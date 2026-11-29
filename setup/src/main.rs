@@ -13,6 +13,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod engine;
+mod fit;
 mod model;
 #[cfg(feature = "preview")]
 mod preview;

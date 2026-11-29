@@ -17,6 +17,28 @@ pub fn load_from_system_only() {
 #[cfg(not(windows))]
 pub fn load_from_system_only() {}
 
+/// The work area of a screen of Windows: without the taskbar.
+#[cfg(windows)]
+#[must_use]
+pub fn work_area(monitor: isize) -> Option<crate::fit::Area> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(0),
+        ..MONITORINFO::default()
+    };
+    // SAFETY: the value lives longer than the call, and has its size. An unknown monitor gives 0.
+    let known = unsafe { GetMonitorInfoW(monitor as *mut _, &raw mut info) };
+    let work = info.rcWork;
+    let length = |from: i32, to: i32| u32::try_from(to.saturating_sub(from)).ok();
+    Some(crate::fit::Area {
+        x: work.left,
+        y: work.top,
+        width: length(work.left, work.right)?,
+        height: length(work.top, work.bottom)?,
+    })
+    .filter(|_| known != 0)
+}
+
 /// How the rights of this process came. Windows numbers the kinds.
 const ELEVATION_FULL: i32 = 2;
 

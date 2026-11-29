@@ -2536,6 +2536,7 @@ dependencies = [
  "inband",
  "rand",
  "serde_json",
+ "skrifa",
  "slint",
  "slint-build",
  "sys-locale",

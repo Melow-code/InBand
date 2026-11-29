@@ -19,13 +19,17 @@ $windowStates = 'installed', 'uninstall', 'uninstalling', 'uninstalled', 'uninst
 function Save-State($program, $state, $theme, $scale) {
   $env:INBAND_PREVIEW = $state; $env:INBAND_PREVIEW_LANG = $Language; $env:INBAND_PREVIEW_THEME = $theme
   $env:SLINT_SCALE_FACTOR = $scale
+  $env:INBAND_PREVIEW_NAMES = Join-Path $Output 'names.txt'
   $arguments = if ($program -eq $PreviewWindow) { @('--from=C:\none') } else { @('--') }
   $process = Start-Process $program -ArgumentList $arguments -PassThru
   $handle = Wait-Window $process
   # The plugs arrive, and the messages cross the line.
   Start-Sleep -Milliseconds 1900
   Save-Window $handle (Join-Path $Output "$state-$Language-$theme$(if ($scale -ne '1') { "-$([int]([double]$scale * 100))" }).png") ([double]$scale)
-  if ($theme -eq 'light' -and $scale -eq '1') { "-- $state $Language"; Get-Names $handle }
+  if ($theme -eq 'light' -and $scale -eq '1') {
+    "-- $state"
+    Assert-Names $handle (Get-Content -Encoding UTF8 $env:INBAND_PREVIEW_NAMES) $state
+  }
   Stop-Process -Id $process.Id -Force
   $process.WaitForExit()
 }
@@ -34,7 +38,8 @@ foreach ($theme in 'light', 'dark') {
   foreach ($state in $windowStates) { Save-State $PreviewWindow $state $theme '1' }
 }
 foreach ($scale in '1.5', '2') {
-  foreach ($state in 'start', 'done-reopen', 'failed-agent', 'none') { Save-State $PreviewSetup $state 'light' $scale }
+  foreach ($state in 'start', 'done-reopen', 'failed-agent', 'none', 'refused') { Save-State $PreviewSetup $state 'light' $scale }
   Save-State $PreviewWindow 'uninstall' 'light' $scale
 }
+Remove-Item (Join-Path $Output 'names.txt')
 'shots: OK'

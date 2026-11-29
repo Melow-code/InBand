@@ -72,6 +72,20 @@ pub fn apply(model: &mut Model, window: &SetupWindow) {
     }
 }
 
+/// Writes the names that a screen reader must find, one `kind: name` on each line, to the file of
+/// `INBAND_PREVIEW_NAMES`: the test compares them with the tree of Windows.
+pub fn write_names(model: &Model, language: Language) {
+    let Ok(path) = std::env::var("INBAND_PREVIEW_NAMES") else {
+        return;
+    };
+    let lines: Vec<String> = crate::texts::names(language, model)
+        .into_iter()
+        .map(|(kind, name)| format!("{kind}: {}", name.replace('\n', "\\n")))
+        .collect();
+    // The test fails without the file.
+    let _ = std::fs::write(path, lines.join("\n"));
+}
+
 /// With `film`, the events of an install that goes as fast as a real one.
 pub fn film() -> Option<std::sync::mpsc::Receiver<Message>> {
     if std::env::var("INBAND_PREVIEW").ok()? != "film" {
