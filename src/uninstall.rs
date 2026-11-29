@@ -303,7 +303,7 @@ fn remove_managed(
             ));
         } else {
             report.say(format!(
-                "{} has changes of you, left untouched",
+                "{} has your changes, left untouched",
                 path.display()
             ));
         }
@@ -316,7 +316,7 @@ fn remove_managed(
                 copy.display()
             ));
         } else if path.exists() {
-            report.say(format!("kept {}: another change of you", copy.display()));
+            report.say(format!("kept {}: another of your changes", copy.display()));
         } else {
             write_file(path, &before, None)?;
             remove_file(&copy).map_err(io_error(&copy))?;
