@@ -1168,6 +1168,10 @@ fn a_codex_config_that_is_not_toml_is_a_failed_agent() {
         write(&config, text);
         let report = install(&options(&home, false), &FakeRunner::new(&["codex"])).unwrap();
         assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+        assert!(
+            !home.join(".codex/config.toml.bak").exists(),
+            "no copy of a file that did not change"
+        );
         assert_eq!(report.agents[1].state.as_str(), "failed");
         assert!(
             report.failures[0].contains("not valid TOML"),
@@ -1241,5 +1245,38 @@ fn a_file_that_changed_in_between_is_read_again() {
             .to_string()
             .contains("close Claude Code")
     );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The user turned InBand off in Codex: each install keeps that, says it, and does not fail. The
+/// program of Codex is not asked to write the server anew.
+#[test]
+fn a_codex_server_that_the_user_turned_off_stays_off() {
+    let home = home("codex-off");
+    let config = home.join(".codex/config.toml");
+    let runner = FakeRunner::new(&["claude", "codex", "systemctl"]);
+    for text in [
+        "[mcp_servers.inband]\ncommand = \"/old/inband\"\nargs = [\"shim\", \"--codex\"]\nenabled = false\n\n[mcp_servers.inband.env]\nA = \"1\"\n",
+        "mcp_servers = { inband = { command = \"/old/inband\", args = [\"shim\"], enabled = false, env = { A = \"1\" } } }\n",
+    ] {
+        write(&config, text);
+        for _ in 0..2 {
+            let report = install(&options(&home, false), &runner).unwrap();
+            assert_eq!(report.agents[1].state.as_str(), "off");
+            assert_eq!(report.failures, [] as [String; 0]);
+            assert!(
+                report
+                    .todo
+                    .iter()
+                    .any(|item| item.contains("turned InBand off in Codex"))
+            );
+            let after = std::fs::read_to_string(&config).unwrap();
+            assert!(
+                after.contains("enabled = false") && after.contains("A = \"1\""),
+                "{after}"
+            );
+        }
+    }
+    assert!(!runner.calls().iter().any(|call| call.contains("codex mcp")));
     std::fs::remove_dir_all(home).unwrap();
 }

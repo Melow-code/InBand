@@ -429,6 +429,10 @@ fn remove_codex_server(
             write_file(path, &kept, None)?;
             report.say(format!("MCP server inband removed from {}", path.display()));
         }
+        // A file that does not name InBand needs no change, whatever is wrong in it.
+        Err(CodexConfigError::NotToml) if !text.contains("inband") => {
+            report.say("no MCP server inband");
+        }
         Ok(None) => report.say(if codex_config::has_any_server(&text) {
             "the MCP server inband does not run the shim, left untouched"
         } else {

@@ -1371,21 +1371,28 @@ pub(crate) fn install_codex(setup: &Setup<'_>, report: &mut Report) -> Result<bo
     set_codex_skills_aside(dir, report)?;
 
     let config = dir.join("config.toml");
-    let pristine = record_codex_config(data, &config)?;
     let text = read_optional(&config)?;
-    match codex_config::with_server(text.as_deref().unwrap_or_default(), binary) {
+    let pristine = match codex_config::with_server(text.as_deref().unwrap_or_default(), binary) {
         Ok(updated) => {
+            let pristine = record_codex_config(data, &config)?;
             if text.as_deref() != Some(updated.as_str()) {
                 record::create_dir(data, dir)?;
                 write_file(&config, &updated, None)?;
             }
             report.say("MCP server inband added: the shim, without approval prompts");
+            pristine
         }
-        Err(CodexConfigError::Form) if setup.runner.find("codex").is_some() => {
+        // The program would write our server anew, and lose what the user set in it.
+        Err(CodexConfigError::Form)
+            if setup.runner.find("codex").is_some()
+                && !codex_config::has_our_server(text.as_deref().unwrap_or_default()) =>
+        {
+            let pristine = record_codex_config(data, &config)?;
             add_codex_server_with_program(setup, &config, report)?;
+            pristine
         }
         Err(error) => return Err(codex_error(&config, &error)),
-    }
+    };
     if pristine && config.exists() {
         record::installed(data, &config)?;
     }

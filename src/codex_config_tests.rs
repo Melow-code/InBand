@@ -9,7 +9,7 @@ fn binary() -> &'static Path {
 /// Adds the server, checks the result, then removes it.
 fn round(text: &str) -> (String, String) {
     let added = with_server(text, binary()).unwrap();
-    assert!(has_server(&added, binary()).unwrap(), "{added}");
+    assert_ne!(state(&added, binary()).unwrap(), Server::Missing, "{added}");
     assert_eq!(with_server(&added, binary()).unwrap(), added);
     let removed = without_server(&added).unwrap().unwrap();
     (added, removed)
@@ -84,7 +84,7 @@ fn arguments_on_several_lines_are_one_value() {
 #[test]
 fn a_header_inside_a_text_is_not_a_table() {
     let text = "note = \"\"\"\n\n[mcp_servers.inband]\ncommand = \"/old/inband\"\nargs = [\"shim\"]\n\"\"\"\n[z]\nq = 2\n";
-    assert!(!has_server(text, Path::new(OLD)).unwrap());
+    assert_eq!(state(text, Path::new(OLD)), Ok(Server::Missing));
     assert!(!has_any_server(text));
     let (added, removed) = round(text);
     assert!(added.starts_with(text));
@@ -114,7 +114,7 @@ fn what_is_not_toml_is_not_changed() {
     for text in ["a = \n", "[x", "mcp_servers = 1\nmcp_servers = 2\n"] {
         assert_eq!(with_server(text, binary()), Err(CodexConfigError::NotToml));
         assert_eq!(without_server(text), Err(CodexConfigError::NotToml));
-        assert!(has_server(text, binary()).is_err());
+        assert!(state(text, binary()).is_err());
     }
     assert_eq!(
         with_server("mcp_servers = 1\n", binary()),
@@ -122,11 +122,58 @@ fn what_is_not_toml_is_not_changed() {
     );
 }
 
+/// `enabled = false` is a choice of the user: the server keeps it, with its other settings, at each
+/// path and in each form.
 #[test]
-fn a_server_that_codex_does_not_start_is_not_ready() {
+fn a_server_that_the_user_turned_off_stays_off() {
+    for text in [
+        "[mcp_servers.inband]\nenabled = false # not now\ncommand = \"/b/inband\"\nargs = [\"shim\", \"--codex\"]\ndefault_tools_approval_mode = \"approve\"\n",
+        "[mcp_servers.inband]\ncommand = \"/old/inband\"\nargs = [\"shim\", \"--codex\"]\nenabled = false # not now\n[mcp_servers.inband.env]\nA = \"1\"\n",
+        "mcp_servers = { inband = { command = \"/old/inband\", args = [\"shim\", \"--codex\"], enabled = false } } # not now\n",
+    ] {
+        let (added, _) = round(text);
+        assert_eq!(state(&added, binary()), Ok(Server::Off));
+        assert!(
+            added.contains("enabled = false") && added.contains("# not now"),
+            "{added}"
+        );
+        assert_eq!(added.contains("A = \"1\""), text.contains("A = \"1\""));
+    }
+}
+
+#[test]
+fn only_the_shim_of_this_binary_counts() {
     let text = with_server("", binary()).unwrap();
-    assert!(!has_server(&format!("{text}enabled = false\n"), binary()).unwrap());
-    assert!(!has_server(&text, Path::new("/other")).unwrap());
+    assert_eq!(state(&text, binary()), Ok(Server::Runs));
+    assert_eq!(state(&text, Path::new("/other")), Ok(Server::Missing));
     let windows = Path::new(r"C:\Users\Zoé b\inband.exe");
-    assert!(has_server(&with_server("", windows).unwrap(), windows).unwrap());
+    let text = with_server("", windows).unwrap();
+    assert_eq!(state(&text, windows), Ok(Server::Runs));
+}
+
+/// A byte order mark and mixed line ends stay, with our table at another path too.
+#[test]
+fn a_mark_and_mixed_line_ends_stay() {
+    let table = "[mcp_servers.inband]\ncommand = \"/old/inband\"\nargs = [\"shim\", \"--codex\"]\n";
+    let mark = '\u{feff}';
+    for (text, left) in [
+        (format!("{mark}{table}"), mark.to_string()),
+        (
+            format!("{mark}{table}\n[z]\r\nq = 2\n"),
+            format!("{mark}\n[z]\r\nq = 2\n"),
+        ),
+        (
+            format!("a = 1\r\nb = 2\n\n{table}\n[z]\r\nq = 2\n"),
+            "a = 1\r\nb = 2\n\n[z]\r\nq = 2\n".to_owned(),
+        ),
+        (
+            format!("{mark}mcp_servers = {{ o = {{ command = \"o\" }} }}\r\nx = 1\n"),
+            format!("{mark}mcp_servers = {{ o = {{ command = \"o\" }} }}\r\nx = 1\n"),
+        ),
+    ] {
+        let (added, removed) = round(&text);
+        assert!(!added.contains(OLD), "{added}");
+        assert_eq!(removed.trim_end(), left.trim_end(), "{text:?}");
+        assert!(added.starts_with(mark) == text.starts_with(mark));
+    }
 }

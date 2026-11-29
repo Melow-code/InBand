@@ -109,6 +109,8 @@ pub enum AgentState {
     Ready,
     /// Connected, and the user must accept the hooks of InBand in the agent.
     Confirm,
+    /// Connected, and the user turned InBand off in the settings of the agent.
+    Off,
     /// Not connected.
     Failed,
 }
@@ -120,6 +122,7 @@ impl AgentState {
             Self::Absent => "absent",
             Self::Ready => "ready",
             Self::Confirm => "confirm",
+            Self::Off => "off",
             Self::Failed => "failed",
         }
     }
@@ -231,6 +234,12 @@ impl Setup<'_> {
         });
         match checked {
             Ok((changed, state)) => {
+                if state == AgentState::Off {
+                    report.todo.push(format!(
+                        "You turned InBand off in {}: it stays off until you turn it on there",
+                        agent.name()
+                    ));
+                }
                 done.state = state;
                 // OpenCode 2 loads a changed plugin itself.
                 done.reopen = (changed || updated)
@@ -276,10 +285,12 @@ impl Setup<'_> {
         check_hooks(&path, &hooks, codex_events(&self.dirs.binary))?;
         let config = self.dirs.codex.join("config.toml");
         let text = read_optional(&config)?.unwrap_or_default();
-        if !codex_config::has_server(&text, &self.dirs.binary)
+        match codex_config::state(&text, &self.dirs.binary)
             .map_err(|error| codex_error(&config, &error))?
         {
-            return Err(not_there("MCP server inband", &config));
+            codex_config::Server::Missing => return Err(not_there("MCP server inband", &config)),
+            codex_config::Server::Off => return Ok(AgentState::Off),
+            codex_config::Server::Runs => {}
         }
         let written = std::fs::metadata(&path)
             .and_then(|meta| meta.modified())

@@ -41,12 +41,32 @@ fn runs_shim(server: &Value) -> bool {
 fn runs(server: &Value, binary: &Path) -> bool {
     server["command"] == json!(binary.display().to_string())
         && server["args"] == json!(["shim", "--codex"])
-        && server.get("enabled") != Some(&json!(false))
 }
 
-/// Returns `true` when Codex runs the shim of `binary` with this configuration.
-pub(crate) fn has_server(text: &str, binary: &Path) -> Result<bool, CodexConfigError> {
-    Ok(server(&parse(text)?).is_some_and(|server| runs(server, binary)))
+/// The server of InBand in a configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Server {
+    /// Codex does not have the shim of this binary.
+    Missing,
+    Runs,
+    /// The user turned it off (`enabled = false`).
+    Off,
+}
+
+/// Returns what Codex does with the shim of `binary`.
+///
+/// # Errors
+///
+/// Returns an error when the text is not TOML.
+pub(crate) fn state(text: &str, binary: &Path) -> Result<Server, CodexConfigError> {
+    let config = parse(text)?;
+    Ok(
+        match server(&config).filter(|server| runs(server, binary)) {
+            None => Server::Missing,
+            Some(server) if server.get("enabled") == Some(&json!(false)) => Server::Off,
+            Some(_) => Server::Runs,
+        },
+    )
 }
 
 /// Returns `true` when a configuration has a server with the name of InBand: ours, or the one of v1.
@@ -154,23 +174,52 @@ fn append(text: &str, binary: &Path) -> String {
 }
 
 /// Changes the text through its document. `None` when the parser would not write the rest of the
-/// text back byte for byte.
+/// text back byte for byte. The lines that do not change keep their line ends, and a byte order mark
+/// stays.
 fn edit(text: &str, change: impl FnOnce(&mut DocumentMut) -> bool) -> Option<String> {
-    let crlf = text.contains("\r\n");
-    let lines = text.replace("\r\n", "\n");
-    if crlf && text.matches('\n').count() != text.matches("\r\n").count() {
-        return None;
-    }
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mark = &text[..text.len() - body.len()];
+    let lines = body.replace("\r\n", "\n");
     let mut document: DocumentMut = lines.parse().ok()?;
     if document.to_string() != lines || !change(&mut document) {
         return None;
     }
-    let result = document.to_string();
-    Some(if crlf {
-        result.replace('\n', "\r\n")
-    } else {
-        result
-    })
+    Some(format!(
+        "{mark}{}",
+        with_line_ends(body, &document.to_string())
+    ))
+}
+
+/// Gives each line of `new` the line end that it has in `old`, where it is the same line at the start
+/// or at the end. The lines between get the line end of the first line.
+fn with_line_ends(old: &str, new: &str) -> String {
+    let old: Vec<&str> = old.split_inclusive('\n').collect();
+    let new: Vec<&str> = new.split_inclusive('\n').collect();
+    let same = |(old, new): &(&&str, &&str)| old.replace("\r\n", "\n") == **new;
+    let start = old.iter().zip(&new).take_while(same).count();
+    let rest = old.len().min(new.len()) - start;
+    let end = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take(rest)
+        .take_while(same)
+        .count();
+    let crlf = old.first().is_some_and(|line| line.ends_with("\r\n"));
+    let between = new[start..new.len() - end].iter().map(|line| {
+        if crlf {
+            line.replace('\n', "\r\n")
+        } else {
+            (*line).to_owned()
+        }
+    });
+    let kept = |lines: &[&str]| lines.concat();
+    format!(
+        "{}{}{}",
+        kept(&old[..start]),
+        between.collect::<String>(),
+        kept(&old[old.len() - end..])
+    )
 }
 
 /// Sets a value. The comment and the spaces around the old one stay.
@@ -250,8 +299,9 @@ fn remove_lines(text: &str) -> String {
         let line = line.trim();
         line == HEADER || line.starts_with("[mcp_servers.inband.")
     };
-    let mut kept: Vec<&str> = Vec::new();
-    let mut lines = text.split_inclusive('\n').peekable();
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut kept: Vec<&str> = vec![&text[..text.len() - body.len()]];
+    let mut lines = body.split_inclusive('\n').peekable();
     while let Some(line) = lines.next() {
         if !is_ours(line) {
             kept.push(line);
@@ -269,7 +319,10 @@ fn remove_lines(text: &str) -> String {
             .map_or(0, |last| last + 1);
         let after = &table[end..];
         let is_blank = |line: Option<&&str>| line.is_none_or(|line| line.trim().is_empty());
-        if is_blank(after.first()) && kept.last().is_some_and(|line| line.trim().is_empty()) {
+        if is_blank(after.first())
+            && kept.len() > 1
+            && kept.last().is_some_and(|line| line.trim().is_empty())
+        {
             kept.pop();
         }
         kept.extend(after);
