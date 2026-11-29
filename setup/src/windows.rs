@@ -28,6 +28,9 @@ pub fn work_area(monitor: isize) -> Option<crate::fit::Area> {
     };
     // SAFETY: the value lives longer than the call, and has its size. An unknown monitor gives 0.
     let known = unsafe { GetMonitorInfoW(monitor as *mut _, &raw mut info) };
+    if known == 0 {
+        return None;
+    }
     let work = info.rcWork;
     let length = |from: i32, to: i32| u32::try_from(to.saturating_sub(from)).ok();
     Some(crate::fit::Area {
@@ -36,7 +39,6 @@ pub fn work_area(monitor: isize) -> Option<crate::fit::Area> {
         width: length(work.left, work.right)?,
         height: length(work.top, work.bottom)?,
     })
-    .filter(|_| known != 0)
 }
 
 /// How the rights of this process came. Windows numbers the kinds.
