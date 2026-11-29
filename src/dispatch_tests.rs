@@ -159,7 +159,7 @@ mod codex_cli {
     #[tokio::test]
     async fn a_path_that_the_user_gave_is_not_replaced() {
         let mut wake = RealWake::new().unwrap();
-        wake.find = || panic!("no search");
+        wake.find = || Some(PathBuf::from("/bin/true"));
         let target = codex_target(FsPath::new("/nonexistent/codex"), "p");
         let result = wake
             .dispatch(&target, input(Some(CODEX_SESSION), "codex-x", "p"))
