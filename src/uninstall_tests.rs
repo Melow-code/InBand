@@ -823,3 +823,44 @@ fn the_file_of_claude_code_comes_back_byte_for_byte() {
         assert!(!home.path(".claude.json.bak").exists());
     }
 }
+
+/// A command or a plugin that the user changes after the install is never lost: not by the uninstall,
+/// not by a second install, not by two changes with an install after each.
+#[test]
+fn a_change_of_the_user_is_never_lost() {
+    for path in [
+        ".claude/commands/lead.md",
+        ".config/opencode/command/join.md",
+        ".config/opencode/plugin/inband.js",
+        ".config/opencode/plugins/inband/index.js",
+    ] {
+        for installs in 0..3 {
+            let home = Home::new("user-change", Manager::Systemd);
+            home.write("inband-build", "binary");
+            home.install();
+            let ours = home.read(path);
+            let mut mine = vec![format!("{ours}\n// change 0\n")];
+            home.write(path, &mine[0]);
+            for number in 1..=installs {
+                home.install();
+                assert_eq!(home.read(path), ours);
+                mine.push(format!("{ours}\n// change {number}\n"));
+                home.write(path, &mine[number]);
+            }
+            ok(&home.uninstall(false, &runner()));
+            let texts: Vec<String> = home.files().into_iter().map(|(_, text)| text).collect();
+            for text in &mine {
+                assert!(
+                    texts.contains(text),
+                    "{path}, {installs} install(s): {text}"
+                );
+            }
+            let active = home.path(path).exists();
+            // A plugin would name a binary that is gone. A command stays the last change.
+            assert_eq!(active, path.ends_with(".md"), "{path}");
+            if active {
+                assert_eq!(home.read(path), mine[installs]);
+            }
+        }
+    }
+}

@@ -35,10 +35,10 @@ const OLD_OPENCODE_PROMPT: &str =
 /// The line of the plugin that names the binary. The installer puts the full path in it.
 const PLUGIN_BIN_LINE: &str = "process.env.INBAND_BIN || \"inband\"";
 
-/// The SHA-256 of each command and plugin that a release published (2.0.0 and 2.1.0), with the plugin
+/// The SHA-256 of each command and plugin that a release published, since 2.0.0, with the plugin
 /// before the installer puts the path of the binary in it. Not by name: the user can have a command
 /// with the same name.
-const PUBLISHED: [&str; 7] = [
+const PUBLISHED: [&str; 11] = [
     "e1420e1d5da9cdd16ce2026cfe568977886781c091ea89383ba720f6862f614f",
     "66938563e7fd29f6ccf34bd629d0df47f43fddcc969d694d6bfa3f2a379d1358",
     "439c32753866e9785a901f85000b5eb33912868cfdd4b1289c810cc7fb58341c",
@@ -46,6 +46,11 @@ const PUBLISHED: [&str; 7] = [
     "ceb95f9591eecf3360e1cbc1cb363738578410bf72d7fc78c94f3c53e0f8caed",
     "00ead03118cf4d3be35ad51747240ec54b4f456cc1bb17fa23a2606711c21f48",
     "8f3eb1ac576877fb00c0209bf22b7a02a7680f5bbb88437d651791522c4d592e",
+    // 2.2.0, with those of 2.1.0 that did not change.
+    "b47af0c6cdbeb89404942438e0d53d0d74e7d7bba43762deccfe04d76fe76cab",
+    "1eb9aa6e2f13ba0b0b6d726f5d556b2486d6d2acf41e9b069ffa365706300b3f",
+    "8735beed385a819e8c9328945121996d9f12c5b0a7948ae49f8ec8f4623418ee",
+    "19057ef84f479e83a2a508e5582ef7939fa002c7f84997a3985e9df8b94bb5ed",
 ];
 /// The lines that only the plugin has, one for each version that the installer wrote.
 const PLUGIN_MARKS: [&str; 4] = [
@@ -88,12 +93,7 @@ pub fn is_written_by_inband(text: &str) -> bool {
 #[must_use]
 pub fn is_published(text: &str) -> bool {
     let text = without_plugin_binary(&text.replace("\r\n", "\n"));
-    let current = CLAUDE_COMMANDS
-        .iter()
-        .chain(&OPENCODE_COMMANDS)
-        .chain([&OPENCODE_PLUGIN, &OPENCODE_2_PLUGIN])
-        .any(|published| *published == text);
-    current || PUBLISHED.contains(&hex::encode(Sha256::digest(text.as_bytes())).as_str())
+    PUBLISHED.contains(&hex::encode(Sha256::digest(text.as_bytes())).as_str())
 }
 
 /// Returns a plugin with the line that names the binary as it is before the install.
@@ -340,6 +340,20 @@ mod tests {
             let plugin = opencode_plugin(plugin, Path::new("/home/u/.local/bin/inband"));
             assert!(plugin.contains("process.env.INBAND_BIN || \"/home/u/.local/bin/inband\""));
             assert!(!plugin.contains(PLUGIN_BIN_LINE));
+        }
+    }
+
+    /// A release that changes a command or a plugin adds its SHA-256 to the list, and the old ones
+    /// stay: the next versions must know the files of this one.
+    #[test]
+    fn the_current_files_are_in_the_list_of_the_published_ones() {
+        for text in CLAUDE_COMMANDS
+            .iter()
+            .chain(&OPENCODE_COMMANDS)
+            .chain([&OPENCODE_PLUGIN, &OPENCODE_2_PLUGIN])
+        {
+            let digest = hex::encode(Sha256::digest(text.as_bytes()));
+            assert!(PUBLISHED.contains(&digest.as_str()), "{digest} of:\n{text}");
         }
     }
 

@@ -1017,14 +1017,13 @@ fn write_owned(
         if v1 {
             set_aside(path, report)?;
             record::created(data, path)?;
-        } else if !record::is_known(data, path)? {
+        } else if is_published(existing) {
             // The record of an earlier install can be lost, and 2.1.0 and 2.0.0 wrote none.
-            if is_published(existing) {
+            if !record::is_known(data, path)? {
                 record::created(data, path)?;
-            } else {
-                // A file of InBand that the user changed, from before this install.
-                record::write_backup(data, path, existing)?;
             }
+        } else {
+            keep_changed(data, path, existing, report)?;
         }
     } else {
         record::created(data, path)?;
@@ -1037,6 +1036,34 @@ fn write_owned(
     }
     write_file(path, text, None)?;
     Ok(Written::Changed)
+}
+
+/// Copies a file of InBand that the user changed, before the installer writes its own text again.
+fn keep_changed(
+    data: &Path,
+    path: &Path,
+    text: &str,
+    report: &mut Report,
+) -> Result<(), InstallError> {
+    let copy = match record::backup(data, path)? {
+        Some(kept) if kept == text => return Ok(()),
+        // The copy of an earlier change stays.
+        Some(_) => {
+            let copy = record::free_copy(path);
+            std::fs::copy(path, &copy).map_err(io_error(&copy))?;
+            copy
+        }
+        None => {
+            record::write_backup(data, path, text)?;
+            record::backup_path(data, path)?
+        }
+    };
+    report.say(format!(
+        "{} is the one of InBand again, your changed one is {}",
+        path.display(),
+        copy.display()
+    ));
+    Ok(())
 }
 
 /// Writes the files of InBand that are in `directory`, and reports them. Returns `true` when one

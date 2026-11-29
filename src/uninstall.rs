@@ -285,14 +285,13 @@ fn remove_managed(
     removed: &mut usize,
     report: &mut Report,
 ) -> Result<(), InstallError> {
-    let created = record::is_created(data, path)?;
     let before = record::backup(data, path)?;
     // A plugin names the binary, which goes: OpenCode must not load it any more.
     let is_plugin = path.extension().is_some_and(|extension| extension == "js");
     if let Some(text) = read_optional(path)? {
         if !is_written_by_inband(&text) {
             report.say(format!("{} is yours, left untouched", path.display()));
-        } else if created || before.is_some() || is_published(&text) {
+        } else if is_published(&text) {
             remove_file(path).map_err(io_error(path))?;
             *removed += 1;
         } else if is_plugin {
@@ -304,7 +303,7 @@ fn remove_managed(
             ));
         } else {
             report.say(format!(
-                "{} was there before the install, left untouched",
+                "{} has changes of you, left untouched",
                 path.display()
             ));
         }
@@ -316,10 +315,12 @@ fn remove_managed(
                 "kept {}: the plugin that you changed",
                 copy.display()
             ));
-        } else if !path.exists() {
+        } else if path.exists() {
+            report.say(format!("kept {}: another change of you", copy.display()));
+        } else {
             write_file(path, &before, None)?;
             remove_file(&copy).map_err(io_error(&copy))?;
-            report.say(format!("{} is as before the install", path.display()));
+            report.say(format!("{} is your changed one again", path.display()));
         }
     }
     record::forget(data, Some(path))
