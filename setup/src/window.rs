@@ -476,6 +476,7 @@ fn show(app: &App, window: &SetupWindow) {
             name: agent.name.into(),
             plug: plug(agent.plug),
             label: texts::label(language, model.phase, agent).into(),
+            hint: texts::hint(language).into(),
             meet_x: first.0,
             meet_y: first.1,
             other_x: second.0,

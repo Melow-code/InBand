@@ -152,7 +152,7 @@ OpenCode names the tools of the plugin `inband_send_message` and so on.
 | ----------- | ------------------------------------------------------------------- |
 | Claude Code | The `Stop` hook waits for mail in the background, and wakes the idle session |
 | Claude Code with the channel | The shim pushes each new message into the session as a channel event |
-| Codex       | `codex queue --thread <session>`. The Codex CLI must support `queue` |
+| Codex       | `codex queue --thread <session>`. Codex must support `queue`. Without `codex` on the `PATH`: the program of the desktop application that runs |
 | OpenCode 2  | The plugin waits for mail and wakes the session in its own process   |
 | OpenCode 1  | `POST /session/<session>/prompt_async` to the session of the mailbox |
 

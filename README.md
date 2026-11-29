@@ -152,7 +152,8 @@ Claude Code:
   `/join x` again.
 
 Codex: accept the hooks of InBand once, and again when an update changes them. The
-wakes need the Codex CLI, with the `codex queue` command.
+wakes need a Codex with the `codex queue` command: the CLI, or the desktop application
+from the Microsoft Store or `/Applications`, while it runs.
 
 OpenCode:
 
@@ -173,7 +174,8 @@ What was tested with 2.2.0, with a local script in place of the models:
   mail, its limits, and the end of the wait after `/clear`, `/solo` and a crash.
 - OpenCode 2.4.2 on Debian 13: the tools, the team commands and the wakes. OpenCode
   1.19.6 and 1.2.0: the tools and the team commands.
-- The hooks in Claude Code 2.1.332 on Windows, with and without Git Bash.
+- The hooks in Claude Code 2.1.332 on Windows, with and without Git Bash, and in
+  Codex 0.172.0 on Windows (2.2.1).
 - The Windows setup on a CI machine: an install in its window, with the keyboard.
 - Not tested on Windows yet: the uninstall in the window, and the silent switches
   of the new setup.
@@ -189,7 +191,7 @@ What was tested with 2.1.0:
   Windows.
 - Not tested: a login after a restart, SmartScreen and antivirus programs, a
   Windows account without administrator rights, a real systemd or launchd session
-  on a user's computer, Windows ARM64, and Codex on Windows.
+  on a user's computer, Windows ARM64, and a wake in the Codex application.
 
 ## Uninstall
 

@@ -186,6 +186,26 @@ pub fn replace_executable(new: &Path, target: &Path) -> io::Result<()> {
     })
 }
 
+/// Returns a path as the program of a command line, for `PowerShell`, `cmd` and Git Bash. A path
+/// with `$` or a backtick does not run in all of them.
+///
+/// `PowerShell` reads a line that starts with a quote as a text, not as a command. So the quotes, if
+/// the path needs them, start after the drive: `C:/"Users/A B/inband.exe"`.
+#[must_use]
+pub fn command_word(path: &Path) -> String {
+    let text = path.display().to_string().replace('\\', "/");
+    if text
+        .chars()
+        .all(|c| c.is_alphanumeric() || ":/._-~".contains(c))
+    {
+        return text;
+    }
+    match text.split_at_checked(3) {
+        Some((drive, rest)) if drive.ends_with(":/") => format!("{drive}\"{rest}\""),
+        _ => shell_quote(path),
+    }
+}
+
 /// Returns a path as one word for `cmd` and for Git Bash. A Windows path cannot contain `"`.
 #[must_use]
 pub fn shell_quote(path: &Path) -> String {
@@ -281,6 +301,19 @@ pub async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_does_not_start_with_a_quote() {
+        for (path, word) in [
+            (r"C:\Users\Zoé\inband.exe", "C:/Users/Zoé/inband.exe"),
+            (
+                r"C:\Users\A & B\inband.exe",
+                r#"C:/"Users/A & B/inband.exe""#,
+            ),
+        ] {
+            assert_eq!(command_word(Path::new(path)), word);
+        }
+    }
 
     #[test]
     fn the_environment_gets_the_usual_names() {

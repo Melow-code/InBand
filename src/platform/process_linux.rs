@@ -29,6 +29,11 @@ pub(super) fn command_lines() -> Vec<Vec<String>> {
         .collect()
 }
 
+/// Codex has no desktop application on Linux.
+pub(super) fn programs() -> Vec<(std::path::PathBuf, Vec<String>)> {
+    Vec::new()
+}
+
 pub(super) fn exists(id: u32) -> bool {
     std::path::Path::new(&format!("/proc/{id}")).exists()
 }

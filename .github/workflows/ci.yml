@@ -57,6 +57,11 @@ jobs:
         shell: pwsh
         run: tests/claude_windows.ps1 "$PWD/target/debug/inband.exe"
 
+      - name: Test the hooks in Codex
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: tests/codex_windows.ps1 "$PWD/target/debug/inband.exe"
+
   # The window of the Windows setup: the code.
   window:
     runs-on: windows-latest

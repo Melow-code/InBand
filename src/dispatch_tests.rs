@@ -136,9 +136,41 @@ mod codex_cli {
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
+    /// The desktop application has its program in its own directory, not on the `PATH`.
+    #[tokio::test]
+    async fn codex_wake_uses_the_codex_that_runs_when_the_command_is_not_there() {
+        const NAME: &str = "running";
+        let (_, log) = fake_codex(NAME, "exit 0");
+        let mut wake = RealWake::new().unwrap();
+        wake.find = || {
+            let dir = format!("inband-dispatch-{NAME}-{}", std::process::id());
+            Some(std::env::temp_dir().join(dir).join("codex"))
+        };
+        let result = wake
+            .dispatch(
+                &codex_target(FsPath::new("inband-no-such-codex"), "p"),
+                input(Some(CODEX_SESSION), "codex-x", "p"),
+            )
+            .await;
+        assert_eq!(result.disposition, WakeDisposition::Queued, "{result:?}");
+        assert!(fs::read_to_string(log).unwrap().contains(CODEX_SESSION));
+    }
+
+    #[tokio::test]
+    async fn a_path_that_the_user_gave_is_not_replaced() {
+        let mut wake = RealWake::new().unwrap();
+        wake.find = || Some(PathBuf::from("/bin/true"));
+        let target = codex_target(FsPath::new("/nonexistent/codex"), "p");
+        let result = wake
+            .dispatch(&target, input(Some(CODEX_SESSION), "codex-x", "p"))
+            .await;
+        assert!(result.detail.contains("cannot start"), "{result:?}");
+    }
+
     #[tokio::test]
     async fn codex_wake_fails_cleanly_without_cli_or_session() {
-        let wake = RealWake::new().unwrap();
+        let mut wake = RealWake::new().unwrap();
+        wake.find = || None;
         let missing = wake
             .dispatch(
                 &codex_target(FsPath::new("/nonexistent/codex"), "p"),
@@ -156,6 +188,34 @@ mod codex_cli {
             .await;
         assert_eq!(no_session.disposition, WakeDisposition::Failed);
     }
+}
+
+/// The Codex of npm is a batch file on Windows, and the prompt has quotes.
+#[cfg(windows)]
+#[tokio::test]
+async fn codex_wake_runs_the_batch_file_of_npm() {
+    let dir = std::env::temp_dir().join(format!("inband wake {}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("codex.cmd");
+    std::fs::write(&script, "@echo %*> \"%~dp0args.txt\"\r\n").unwrap();
+    let prompt = "read for=\"{mailbox}\" & reply";
+    let target = WakeTarget::Codex {
+        command: script.display().to_string(),
+        retry_delays_seconds: Vec::new(),
+        common: common(prompt),
+    };
+    let session = "019f6767-789c-73b2-bc5c-ac8575f29efd";
+    let result = RealWake::new()
+        .unwrap()
+        .dispatch(&target, input(Some(session), "codex-x", prompt))
+        .await;
+    assert_eq!(result.disposition, WakeDisposition::Queued, "{result:?}");
+    let args = std::fs::read_to_string(dir.join("args.txt")).unwrap();
+    assert!(
+        args.contains("queue") && args.contains(session) && args.contains("reply"),
+        "{args}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A fake `OpenCode` server: it lists sessions, and keeps the prompts that it receives.

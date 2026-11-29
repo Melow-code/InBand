@@ -1,6 +1,7 @@
 //! The processes of Windows and macOS.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
@@ -59,6 +60,34 @@ pub(super) fn command_lines() -> Vec<Vec<String>> {
                 _ => {}
             }
             args
+        })
+        .collect()
+}
+
+/// The programs that this user runs, as the system names them, with their command lines.
+pub(super) fn programs() -> Vec<(PathBuf, Vec<String>)> {
+    let Ok(mut system) = System::new() else {
+        return Vec::new();
+    };
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .with_cmd(UpdateKind::Always)
+            .with_exe(UpdateKind::Always)
+            .with_user(UpdateKind::Always),
+    );
+    let own = sysinfo::get_current_pid()
+        .ok()
+        .and_then(|id| system.process(id)?.user_id().cloned());
+    system
+        .processes()
+        .values()
+        .filter(|process| own.is_some() && process.user_id() == own.as_ref())
+        .filter_map(|process| {
+            let args = process.cmd().iter();
+            let args = args.map(|item| item.to_string_lossy().into_owned());
+            Some((process.exe()?.to_owned(), args.collect()))
         })
         .collect()
 }

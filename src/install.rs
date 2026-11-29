@@ -642,6 +642,15 @@ fn hook_command(binary: &Path, client: &str) -> String {
 
 /// Returns the text of a shell word without its quotes, or `None` for more than one word.
 fn one_word(text: &str) -> Option<String> {
+    // The quotes start after the drive, as `platform::command_word` writes them.
+    if let Some((drive, rest)) = text.split_at_checked(3)
+        && drive.ends_with(":/")
+        && let Some(inner) = rest
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+    {
+        return (!inner.contains('"')).then(|| format!("{drive}{inner}"));
+    }
     for quote in ['\'', '"'] {
         if let Some(inner) = text
             .strip_prefix(quote)
@@ -1149,7 +1158,7 @@ pub(crate) fn codex_events(binary: &Path) -> Vec<(&'static str, Value)> {
     let hook = |message: &str| {
         json!({
             "type": "command",
-            "command": hook_command(binary, "codex"),
+            "command": format!("{} hook codex", platform::command_word(binary)),
             "statusMessage": message,
             "timeout": 5,
         })

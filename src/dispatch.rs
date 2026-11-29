@@ -3,6 +3,9 @@
 //!
 //! A wake prompt comes from the configuration. It never contains message content.
 
+use std::ffi::OsStr;
+use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -12,6 +15,7 @@ use tokio::process::Command;
 
 use crate::config::WakeTarget;
 use crate::opencode_session;
+use crate::platform;
 use crate::wake::{WakeDispatch, WakeDisposition, WakeFuture, WakeInput, WakeResult};
 
 const WAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -21,6 +25,8 @@ const MAX_DETAIL_CHARS: usize = 4096;
 pub struct RealWake {
     http: reqwest::Client,
     timeout: Duration,
+    /// Finds the program of a Codex that runs.
+    find: fn() -> Option<PathBuf>,
 }
 
 impl RealWake {
@@ -47,7 +53,11 @@ impl RealWake {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
             .build()?;
-        Ok(Self { http, timeout })
+        Ok(Self {
+            http,
+            timeout,
+            find: platform::running_codex_app,
+        })
     }
 }
 
@@ -55,7 +65,7 @@ impl WakeDispatch for RealWake {
     fn dispatch(&self, target: &WakeTarget, input: WakeInput) -> WakeFuture {
         match target {
             WakeTarget::Codex { command, .. } => {
-                Box::pin(wake_codex(command.clone(), input, self.timeout))
+                Box::pin(wake_codex(command.clone(), input, self.timeout, self.find))
             }
             WakeTarget::Opencode { base_url, .. } => {
                 Box::pin(wake_opencode(self.http.clone(), base_url.clone(), input))
@@ -82,19 +92,37 @@ fn clip(text: &str) -> String {
 ///
 /// The command runs without a shell, so no value can add a shell command. A running Codex CLI reads
 /// the prompt when its current turn ends. When the time ends, the command stops.
-async fn wake_codex(command: String, input: WakeInput, timeout: Duration) -> WakeResult {
+async fn wake_codex(
+    command: String,
+    input: WakeInput,
+    timeout: Duration,
+    find: fn() -> Option<PathBuf>,
+) -> WakeResult {
     let Some(session_id) = input.session_id else {
         return WakeResult::failed("no Codex session id to wake");
     };
     let mailbox = input.mailbox.unwrap_or(input.recipient);
     let prompt = render_prompt(&input.prompt, &mailbox);
-    let child = Command::new(&command)
-        .args(["queue", "--thread", &session_id, "--message", &prompt])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn();
+    let start = |program: &OsStr| {
+        Command::new(program)
+            .args(["queue", "--thread", &session_id, "--message", &prompt])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+    };
+    let child = match start(OsStr::new(&command)) {
+        // The desktop application of Codex has its program in its own directory, not on the `PATH`.
+        // A path that the user gave stays the only one.
+        Err(error) if error.kind() == ErrorKind::NotFound && !command.contains(['/', '\\']) => {
+            match tokio::time::timeout(timeout, running(find)).await {
+                Ok(Some(program)) => start(program.as_os_str()),
+                _ => Err(error),
+            }
+        }
+        child => child,
+    };
     let child = match child {
         Ok(child) => child,
         Err(error) => return WakeResult::failed(format!("cannot start {command}: {error}")),
@@ -120,6 +148,11 @@ async fn wake_codex(command: String, input: WakeInput, timeout: Duration) -> Wak
             WakeResult::failed(format!("codex queue failed ({code}): {}", clip(&text)))
         }
     }
+}
+
+/// Looks for a program that this user runs, away from the thread of the requests.
+async fn running(find: fn() -> Option<PathBuf>) -> Option<PathBuf> {
+    tokio::task::spawn_blocking(find).await.ok()?
 }
 
 /// One session of the `GET /session` answer of `OpenCode`.
