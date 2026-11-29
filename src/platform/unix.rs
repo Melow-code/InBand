@@ -139,6 +139,12 @@ pub fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 
+/// Returns a path as the program of a command line.
+#[must_use]
+pub fn command_word(path: &Path) -> String {
+    shell_quote(path)
+}
+
 /// Returns the id of the process that started this one.
 #[must_use]
 pub fn parent_process_id() -> Option<u32> {

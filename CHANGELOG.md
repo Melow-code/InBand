@@ -1,6 +1,13 @@
 # Changelog
 
-## 2.2.0
+## 2.2.1
+
+Fixed
+
+- The hooks of Codex did not run on Windows: Codex runs them in PowerShell, where a
+  path in quotes is a text. Codex asks you to accept the new hooks.
+
+## 2.2.0 (2026-11-29)
 
 Added
 

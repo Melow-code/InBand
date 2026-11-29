@@ -108,7 +108,7 @@ fn check_the_clients(home: &Path, report: &Report, calls: &[String]) {
     for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
         assert_eq!(
             commands(&codex_hooks, event),
-            vec![format!("{quoted} hook codex")]
+            vec![format!("{} hook codex", platform::command_word(&binary))]
         );
     }
     for name in TEAM_COMMANDS {
@@ -736,6 +736,8 @@ fn the_hooks_of_other_tools_stay_and_every_old_hook_of_inband_goes() {
     ];
     let codex_old = [
         "'/old/bin/inband' hook codex",
+        "\"C:/Users/H/Programs/inband/inband.exe\" hook codex",
+        "C:/\"Users/H D/Programs/inband/inband.exe\" hook codex",
         "\"/b/bun\" run \"/h/.local/share/mcp-servers/agent-bridge/scripts/codex-hook.ts\"",
         "bun run /h/src/InBand/scripts/codex-hook.ts",
     ];

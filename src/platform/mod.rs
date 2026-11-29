@@ -21,9 +21,9 @@ mod process;
 mod process;
 
 pub use imp::{
-    copy_access, create_new, create_private_dir, create_private_file, detach, find_executable,
-    is_private, make_private, parent_process_id, remove_tree, replace_executable, set_access,
-    shell_quote, shutdown_signal,
+    command_word, copy_access, create_new, create_private_dir, create_private_file, detach,
+    find_executable, is_private, make_private, parent_process_id, remove_tree, replace_executable,
+    set_access, shell_quote, shutdown_signal,
 };
 
 /// Who can use a file.
