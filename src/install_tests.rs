@@ -40,6 +40,17 @@ fn commands(settings: &Value, event: &str) -> Vec<String> {
         .collect()
 }
 
+/// The command of the Claude Code hooks, with the quotes of this system.
+fn claude_command(binary: &Path) -> String {
+    let client = crate::claude_hooks::Client {
+        system: platform::SYSTEM,
+        version: None,
+        git_bash: false,
+    };
+    let form = crate::claude_hooks::Form::choose(binary, &client).unwrap();
+    hook_text(&form.events(binary)[0].1).unwrap()
+}
+
 /// The data directory of the install under test. The environment of the tests has no
 /// `LOCALAPPDATA`, so on Windows it is in the fake home too.
 fn data(home: &Path) -> PathBuf {
@@ -51,7 +62,12 @@ fn a_fresh_install_sets_up_the_daemon_and_every_client() {
     let home = home("fresh");
     let runner = FakeRunner::new(&["claude", "codex", "systemctl"]);
     let report = install(&options(&home, false), &runner).unwrap();
-    let binary = installed_binary(&home, &EnvMap::new());
+    check_the_daemon(&home, &report);
+    check_the_clients(&home, &report, &runner.calls());
+}
+
+fn check_the_daemon(home: &Path, report: &Report) {
+    let binary = installed_binary(home, &EnvMap::new());
     assert_eq!(report.binary, binary);
     assert_eq!(
         platform::find_executable(&binary.parent().unwrap().display().to_string(), "inband"),
@@ -59,28 +75,32 @@ fn a_fresh_install_sets_up_the_daemon_and_every_client() {
         "the installed binary can run"
     );
 
-    let tokens = std::fs::read_to_string(data(&home).join("tokens.env")).unwrap();
-    assert!(platform::is_private(&data(&home).join("tokens.env")));
+    let tokens = std::fs::read_to_string(data(home).join("tokens.env")).unwrap();
+    assert!(platform::is_private(&data(home).join("tokens.env")));
     for name in TOKEN_VARS {
         let line = tokens.lines().find(|line| line.starts_with(name)).unwrap();
         assert_eq!(line.len(), name.len() + 1 + 64, "{line}");
     }
-    let config = json_file(&data(&home).join("config.json"));
-    assert!(platform::is_private(&data(&home).join("config.json")));
+    let config = json_file(&data(home).join("config.json"));
+    assert!(platform::is_private(&data(home).join("config.json")));
     assert_eq!(config["wake"]["codex"]["command"], "/usr/bin/codex");
     assert_eq!(report.port, Some(7447));
+}
 
+fn check_the_clients(home: &Path, report: &Report, calls: &[String]) {
+    let binary = installed_binary(home, &EnvMap::new());
     let quoted = platform::shell_quote(&binary);
     let settings = json_file(&home.join(".claude/settings.json"));
     for event in [
         "SessionStart",
         "UserPromptSubmit",
         "PostToolUse",
+        "Stop",
         "SessionEnd",
     ] {
         assert_eq!(
             commands(&settings, event),
-            vec![format!("{quoted} hook claude")],
+            vec![claude_command(&binary)],
             "{event}"
         );
     }
@@ -118,16 +138,33 @@ fn a_fresh_install_sets_up_the_daemon_and_every_client() {
         "{unit}"
     );
 
-    let calls = runner.calls();
     let shim = format!(
         "/usr/bin/claude mcp add --scope user inband -- {} shim",
         binary.display()
     );
     assert!(calls.contains(&shim), "{calls:#?}");
-    assert!(calls.contains(&format!(
-        "/usr/bin/codex mcp add inband -- {} shim --codex",
-        binary.display()
-    )));
+    let codex = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+    assert_eq!(
+        codex,
+        format!(
+            "[mcp_servers.inband]\ndefault_tools_approval_mode = \"approve\"\ncommand = {}\nargs = [\"shim\", \"--codex\"]\n",
+            json!(binary.display().to_string())
+        )
+    );
+    assert!(!calls.iter().any(|call| call.contains("/codex")));
+    let states: Vec<_> = report
+        .agents
+        .iter()
+        .map(|done| (done.agent.id(), done.state.as_str(), done.reopen))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("claude", "ready", false),
+            ("codex", "confirm", false),
+            ("opencode", "ready", false)
+        ]
+    );
     assert!(
         !report
             .todo
@@ -251,7 +288,8 @@ fn a_v1_install_is_migrated_and_the_files_of_the_user_are_kept() {
             .any(|command| command.contains("inband-name.sh"))
     );
     assert_eq!(commands(&settings, "PostToolUse").len(), 1);
-    assert_eq!(commands(&settings, "Stop"), vec!["notify-send done"]);
+    let stop = commands(&settings, "Stop");
+    assert_eq!(stop[..stop.len() - 1], ["notify-send done"]);
     assert!(home.join(".claude/settings.json.bak").exists());
     assert!(!home.join(".claude/hooks/inband-name.sh").exists());
     assert!(
@@ -396,31 +434,6 @@ fn an_opencode_config_with_comments_is_left_to_the_user() {
 }
 
 #[test]
-fn codex_calls_the_inband_tools_without_approval_prompts() {
-    let home = home("approve");
-    let config = home.join(".codex/config.toml");
-    write(
-        &config,
-        "model = \"o4\"\n\n[mcp_servers.inband]\ncommand = \"/b/inband\"\nargs = [\"shim\", \"--codex\"]\n\n[mcp_servers.other]\ncommand = \"x\"\n",
-    );
-    let mut report = Report::default();
-    approve_codex_tools(&config, &mut report).unwrap();
-    approve_codex_tools(&config, &mut report).unwrap();
-    let text = std::fs::read_to_string(&config).unwrap();
-    assert_eq!(
-        text.matches("default_tools_approval_mode").count(),
-        1,
-        "{text}"
-    );
-    let inband = text.split("[mcp_servers.other]").next().unwrap();
-    assert!(
-        inband.contains("[mcp_servers.inband]\ndefault_tools_approval_mode = \"approve\""),
-        "{text}"
-    );
-    assert!(text.ends_with("[mcp_servers.other]\ncommand = \"x\"\n"));
-}
-
-#[test]
 fn running_it_again_restores_a_changed_file() {
     let home = home("restore");
     install(&options(&home, false), &FakeRunner::new(&[])).unwrap();
@@ -478,8 +491,14 @@ fn the_json_files_of_the_user_keep_their_order_indent_and_line_ends() {
     install(&options(&home, false), &runner).unwrap();
     // The command as JSON text: the quotes and the separators of this system are escaped.
     let binary = installed_binary(&home, &EnvMap::new());
-    let command =
-        serde_json::to_string(&format!("{} hook claude", platform::shell_quote(&binary))).unwrap();
+    let command = serde_json::to_string(&claude_command(&binary)).unwrap();
+    // The waiting hook goes behind the one of the user.
+    let user_hooks_after = user_hooks.replace(
+        "\n\t\t],\n\t\t\"PreToolUse\"",
+        &format!(
+            ",\n\t\t\t{{\n\t\t\t\t\"hooks\": [\n\t\t\t\t\t{{\n\t\t\t\t\t\t\"type\": \"command\",\n\t\t\t\t\t\t\"command\": {command},\n\t\t\t\t\t\t\"timeout\": 86400,\n\t\t\t\t\t\t\"async\": true,\n\t\t\t\t\t\t\"asyncRewake\": true\n\t\t\t\t\t}}\n\t\t\t\t]\n\t\t\t}}\n\t\t],\n\t\t\"PreToolUse\""
+        ),
+    );
     let mut ours = String::new();
     for (event, timeout) in [
         ("SessionStart", 10),
@@ -493,7 +512,7 @@ fn the_json_files_of_the_user_keep_their_order_indent_and_line_ends() {
         )
         .unwrap();
     }
-    let expected = crlf(&format!("{user_hooks}{ours}{user_end}"));
+    let expected = crlf(&format!("{user_hooks_after}{ours}{user_end}"));
     assert_eq!(std::fs::read_to_string(&settings).unwrap(), expected);
     assert_eq!(
         std::fs::read_to_string(&opencode).unwrap(),
@@ -505,23 +524,6 @@ fn the_json_files_of_the_user_keep_their_order_indent_and_line_ends() {
     assert_eq!(
         std::fs::read_to_string(&opencode).unwrap(),
         crlf(opencode_kept)
-    );
-    std::fs::remove_dir_all(home).unwrap();
-}
-
-/// The Codex config keeps its line ends and a missing final line end.
-#[test]
-fn the_codex_config_keeps_its_line_ends() {
-    let home = home("codex-crlf");
-    let config = home.join(".codex/config.toml");
-    write(
-        &config,
-        "model = \"o4\"\r\n\r\n[mcp_servers.inband]\r\ncommand = \"/b/inband\"",
-    );
-    approve_codex_tools(&config, &mut Report::default()).unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&config).unwrap(),
-        "model = \"o4\"\r\n\r\n[mcp_servers.inband]\r\ndefault_tools_approval_mode = \"approve\"\r\ncommand = \"/b/inband\""
     );
     std::fs::remove_dir_all(home).unwrap();
 }
@@ -545,7 +547,7 @@ fn a_binary_of_a_package_manager_stays_where_it_is() {
     let settings = json_file(&home.join(".claude/settings.json"));
     assert_eq!(
         commands(&settings, "SessionStart"),
-        vec![format!("{quoted} hook claude")]
+        vec![claude_command(&package)]
     );
     let unit = std::fs::read_to_string(home.join(".config/systemd/user/inband.service")).unwrap();
     assert!(
@@ -748,7 +750,8 @@ fn the_hooks_of_other_tools_stay_and_every_old_hook_of_inband_goes() {
         &hook_file(&[&codex_others[..], &codex_old].concat()),
     );
     install(&options(&home, false), &FakeRunner::new(&[])).unwrap();
-    assert_eq!(commands(&json_file(&settings), "Stop"), claude_others);
+    let claude = commands(&json_file(&settings), "Stop");
+    assert_eq!(claude[..claude.len() - 1], claude_others);
     let codex = commands(&json_file(&hooks), "Stop");
     assert_eq!(codex[..codex.len() - 1], codex_others);
     let _ = std::fs::remove_dir_all(&home);
@@ -764,13 +767,13 @@ fn the_hooks_of_the_previous_binary_are_replaced() {
     given.binary = Some(package);
     install(&given, &FakeRunner::new(&[])).unwrap();
     install(&options(&home, false), &FakeRunner::new(&[])).unwrap();
-    let quoted = platform::shell_quote(&installed_binary(&home, &EnvMap::new()));
+    let binary = installed_binary(&home, &EnvMap::new());
     assert_eq!(
         commands(
             &json_file(&home.join(".claude/settings.json")),
             "SessionStart"
         ),
-        vec![format!("{quoted} hook claude")]
+        vec![claude_command(&binary)]
     );
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -1069,4 +1072,211 @@ fn without_a_service_a_running_daemon_is_not_restarted_and_the_user_knows() {
     assert!(report.port_taken, "no health check");
     assert_eq!(report.failures, [] as [String; 0]);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// The exec form of a hook is ours too.
+#[test]
+fn the_exec_form_is_known() {
+    let hook = json!({ "command": "C:/Users/A B/inband.exe", "args": ["hook", "claude"] });
+    let text = hook_text(&hook).unwrap();
+    assert!(is_our_hook(&text, "claude", &[]), "{text}");
+    assert!(is_our_hook(
+        "C:/Users/Zoé/inband.exe hook claude",
+        "claude",
+        &[]
+    ));
+}
+
+/// An old Claude Code gets no hook that it runs wrong.
+#[test]
+fn the_hooks_follow_the_version_of_claude_code() {
+    let home = home("claude-version");
+    let runner = FakeRunner::new(&["claude"]);
+    runner.reply("--version", true, "2.1.200 (Claude Code)\n");
+    let report = install(&options(&home, false), &runner).unwrap();
+    let path = home.join(".claude/settings.json");
+    assert!(json_file(&path)["hooks"].get("Stop").is_none());
+    assert_eq!(report.agents[0].state.as_str(), "ready");
+    assert!(
+        report
+            .todo
+            .iter()
+            .any(|item| item.contains("Update Claude Code"))
+    );
+    // After its update, a new install adds the waiting hook.
+    let runner = FakeRunner::new(&["claude"]);
+    runner.reply("--version", true, "2.1.332 (Claude Code)\n");
+    install(&options(&home, false), &runner).unwrap();
+    assert_eq!(commands(&json_file(&path), "Stop").len(), 1);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// `inband install --json` gives the events as they happen.
+#[test]
+fn the_events_tell_the_state_of_each_agent() {
+    let home = home("events");
+    std::fs::remove_dir_all(home.join(".config/opencode")).unwrap();
+    std::fs::write(home.join(".claude/settings.json"), "{").unwrap();
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = std::rc::Rc::clone(&events);
+    let mut report = Report {
+        events: Some(Box::new(move |event| sink.borrow_mut().push(event.clone()))),
+        ..Report::default()
+    };
+    install_into(
+        &options(&home, false),
+        &FakeRunner::new(&["systemctl"]),
+        &mut report,
+    )
+    .unwrap();
+    let events: Vec<String> = events
+        .borrow()
+        .iter()
+        .map(|event| {
+            let text = |name: &str| event[name].as_str().unwrap_or_default().to_owned();
+            format!("{} {} {}", text("event"), text("agent"), text("state"))
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "agent-start claude ",
+            "agent claude failed",
+            "agent-start codex ",
+            "agent codex confirm",
+            "agent opencode absent",
+            "daemon-start  ",
+        ]
+    );
+    assert_eq!(report.failures.len(), 1);
+    assert!(
+        report.agents[0]
+            .detail
+            .as_ref()
+            .unwrap()
+            .contains("settings.json")
+    );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A Codex configuration that is not TOML stays, and the agent is not "connected".
+#[test]
+fn a_codex_config_that_is_not_toml_is_a_failed_agent() {
+    let home = home("not-toml");
+    let config = home.join(".codex/config.toml");
+    for text in ["model = \n", "note = \"\"\"\n[mcp_servers.inband]\n"] {
+        write(&config, text);
+        let report = install(&options(&home, false), &FakeRunner::new(&["codex"])).unwrap();
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+        assert!(
+            !home.join(".codex/config.toml.bak").exists(),
+            "no copy of a file that did not change"
+        );
+        assert_eq!(report.agents[1].state.as_str(), "failed");
+        assert!(
+            report.failures[0].contains("not valid TOML"),
+            "{:?}",
+            report.failures
+        );
+    }
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// Without the program of Claude Code, the install changes its file: the other bytes stay, and a copy
+/// goes first.
+#[test]
+fn the_file_of_claude_code_keeps_each_other_byte() {
+    let home = home("claude-json");
+    let path = home.join(".claude.json");
+    let text = "{\"n\":1.50 ,  \"mcpServers\" : {\"x\":{ }},\r\n \"u\":\"\\u00e9\"}";
+    write(&path, text);
+    // A program that fails is the same as none.
+    let runner = FakeRunner::new(&["claude"]);
+    runner.reply("mcp add", false, "no\n");
+    install(&options(&home, false), &runner).unwrap();
+    let after = std::fs::read_to_string(&path).unwrap();
+    let binary = installed_binary(&home, &EnvMap::new());
+    assert!(is_claude_server(
+        &json_file(&path)["mcpServers"]["inband"],
+        &binary
+    ));
+    assert!(
+        after.starts_with("{\"n\":1.50 ,  \"mcpServers\" : {\"x\":{ },"),
+        "{after}"
+    );
+    assert!(after.ends_with("},\r\n \"u\":\"\\u00e9\"}"));
+    let copy = home.join(".claude.json.bak");
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), text);
+    install(&options(&home, false), &runner).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// Claude Code can write its file between the read and the write of the installer.
+#[test]
+fn a_file_that_changed_in_between_is_read_again() {
+    let home = home("claude-race");
+    let path = home.join(".claude.json");
+    write(&path, "{\"a\":1}");
+    assert!(!replace_if_same(&path, Some("{\"a\":0}"), "{}").unwrap());
+    assert!(!replace_if_same(&path, None, "{}").unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":1}");
+    // It is not the text that was read for the first two times.
+    let tries = std::cell::Cell::new(0);
+    change_claude_config(&data(&home), &path, |text| {
+        tries.set(tries.get() + 1);
+        if tries.get() < 3 {
+            write(&path, &format!("{{\"a\":{}}}", tries.get() + 1));
+        }
+        json_edit::add(text, &[], "mcpServers", "{}").map(|text| (text, true))
+    })
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "{\"a\":3,\"mcpServers\":{}}"
+    );
+    let always = change_claude_config(&data(&home), &path, |text| {
+        write(&path, &format!("{text} "));
+        Some(("{}".to_owned(), false))
+    });
+    assert!(
+        always
+            .unwrap_err()
+            .to_string()
+            .contains("close Claude Code")
+    );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The user turned InBand off in Codex: each install keeps that, says it, and does not fail. The
+/// program of Codex is not asked to write the server anew.
+#[test]
+fn a_codex_server_that_the_user_turned_off_stays_off() {
+    let home = home("codex-off");
+    let config = home.join(".codex/config.toml");
+    let runner = FakeRunner::new(&["claude", "codex", "systemctl"]);
+    for text in [
+        "[mcp_servers.inband]\ncommand = \"/old/inband\"\nargs = [\"shim\", \"--codex\"]\nenabled = false\n\n[mcp_servers.inband.env]\nA = \"1\"\n",
+        "mcp_servers = { inband = { command = \"/old/inband\", args = [\"shim\"], enabled = false, env = { A = \"1\" } } }\n",
+    ] {
+        write(&config, text);
+        for _ in 0..2 {
+            let report = install(&options(&home, false), &runner).unwrap();
+            assert_eq!(report.agents[1].state.as_str(), "off");
+            assert_eq!(report.failures, [] as [String; 0]);
+            assert!(
+                report
+                    .todo
+                    .iter()
+                    .any(|item| item.contains("turned InBand off in Codex"))
+            );
+            let after = std::fs::read_to_string(&config).unwrap();
+            assert!(
+                after.contains("enabled = false") && after.contains("A = \"1\""),
+                "{after}"
+            );
+        }
+    }
+    assert!(!runner.calls().iter().any(|call| call.contains("codex mcp")));
+    std::fs::remove_dir_all(home).unwrap();
 }

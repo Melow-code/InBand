@@ -26,7 +26,7 @@ use crate::db::{iso, iso_now, parse_iso};
 use crate::opencode_session;
 use crate::protocol::Role;
 use crate::sanitize::{contains_token, sanitize};
-use crate::wake::{WakeDispatch, WakeInput, WakeResult};
+use crate::wake::{WakeDispatch, WakeDisposition, WakeInput, WakeResult};
 
 const MAX_PENDING_WAITS_PER_AGENT: usize = 8;
 const MAX_PENDING_SUBSCRIPTIONS_PER_TARGET: usize = 8;
@@ -35,6 +35,17 @@ const MAX_PENDING_SUBSCRIPTIONS_PER_TARGET: usize = 8;
 const MAX_WAIT_SECONDS: u64 = 50;
 const MAX_LONG_WAIT_SECONDS: u64 = 1800;
 const MAX_SUBSCRIBE_SECONDS: u64 = 300;
+/// The limits of the wakes that a session waits for, the same as in the example configuration.
+const SELF_WAKE: WakeLimits = WakeLimits {
+    debounce_seconds: 30,
+    max_per_hour: 20,
+};
+/// A session that works reads its mail within this time, and needs no wake.
+const MIN_SETTLE_SECONDS: u64 = 3;
+const MAX_SETTLE_SECONDS: u64 = 120;
+/// The start of a setting: the newest message that a mailbox woke for.
+const WOKEN: &str = "woken:";
+const WAKER_TICK: Duration = Duration::from_secs(1);
 const MAX_HISTORY: u32 = 500;
 /// The maximum number of messages that one sender sends in one minute.
 const SEND_RATE_PER_MINUTE: usize = 30;
@@ -302,6 +313,8 @@ pub struct Bridge {
     send_times: Mutex<HashMap<String, VecDeque<Instant>>>,
     /// The Codex wake in progress, for each mailbox.
     retries: Mutex<HashMap<String, RetryState>>,
+    /// The session that waits for its wake, for each mailbox: the id of its wait.
+    wakers: Mutex<HashMap<String, u64>>,
     /// The source of the ids of the long polls and of the wake generations.
     next_id: AtomicU64,
     started_at: String,
@@ -321,6 +334,43 @@ impl Drop for WaitGuard<'_> {
             if *count == 0 {
                 listeners.waits.remove(&self.mailbox);
             }
+        }
+    }
+}
+
+/// How often a mailbox can wake its session.
+#[derive(Debug, Clone, Copy)]
+struct WakeLimits {
+    debounce_seconds: u32,
+    max_per_hour: u32,
+}
+
+/// What a wait for a wake gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeWait {
+    /// The session must read its mail: the number of unread messages, and the newest. The session
+    /// says with [`Bridge::wake_delivered`] that it woke for it.
+    Wake { unread: usize, last: i64 },
+    /// The time ended.
+    Timeout,
+    /// Another wait of the same mailbox started.
+    Replaced,
+    /// The session is in no team: no mail can come.
+    Solo,
+}
+
+/// Forgets the wait for a wake when it ends, unless a newer one replaced it.
+struct WakerGuard<'a> {
+    bridge: &'a Bridge,
+    mailbox: String,
+    id: u64,
+}
+
+impl Drop for WakerGuard<'_> {
+    fn drop(&mut self) {
+        let mut wakers = lock(&self.bridge.wakers);
+        if wakers.get(&self.mailbox) == Some(&self.id) {
+            wakers.remove(&self.mailbox);
         }
     }
 }
@@ -383,6 +433,7 @@ impl Bridge {
             listeners: Mutex::default(),
             send_times: Mutex::default(),
             retries: Mutex::default(),
+            wakers: Mutex::default(),
             next_id: AtomicU64::new(1),
             started_at: iso_now(),
         })
@@ -1368,6 +1419,142 @@ impl Bridge {
         }
     }
 
+    /// Waits until the session of a mailbox must wake to read its mail. The session waits itself,
+    /// so the daemon needs no way into its client. The answer has no content of a message.
+    ///
+    /// A wake obeys the limits of [`SELF_WAKE`], and comes once for the same mail: mail that stays
+    /// unread wakes nobody again after [`Bridge::wake_delivered`]. It does not come while the
+    /// session waits with `wait_for_messages`, or reads its mail within `settle_seconds`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the name is not valid, the caller cannot act for the mailbox, or the
+    /// database fails.
+    pub async fn wait_for_wake(
+        &self,
+        caller: &Caller,
+        mailbox_raw: &str,
+        timeout_seconds: u64,
+        settle_seconds: u64,
+    ) -> Result<WakeWait, BridgeError> {
+        let mailbox = self.acting_mailbox(caller, mailbox_raw, "mailbox")?;
+        if self.role_of(&mailbox)? == Role::Solo {
+            return Ok(WakeWait::Solo);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        lock(&self.wakers).insert(mailbox.clone(), id);
+        let _guard = WakerGuard {
+            bridge: self,
+            mailbox: mailbox.clone(),
+            id,
+        };
+        let replaced = || lock(&self.wakers).get(&mailbox) != Some(&id);
+        let settle = settle_seconds.clamp(MIN_SETTLE_SECONDS, MAX_SETTLE_SECONDS);
+        let mut events = self.events.subscribe();
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_secs(timeout_seconds.clamp(1, MAX_SUBSCRIBE_SECONDS));
+        let mut check = true;
+        loop {
+            if check {
+                // The user can take the session out of its team at any time.
+                if self.role_of(&mailbox)? == Role::Solo {
+                    return Ok(WakeWait::Solo);
+                }
+                if self.unread_after_wake(&mailbox)?.is_empty() {
+                    check = false;
+                } else if self.can_wake(&mailbox)? {
+                    for _ in 0..settle {
+                        tokio::time::sleep(WAKER_TICK).await;
+                        if replaced() {
+                            return Ok(WakeWait::Replaced);
+                        }
+                    }
+                    let unread = self.unread_after_wake(&mailbox)?;
+                    if self.role_of(&mailbox)? != Role::Solo
+                        && self.can_wake(&mailbox)?
+                        && let Some(last) = unread.last()
+                    {
+                        self.record_wake(
+                            &mailbox,
+                            &WakeResult {
+                                disposition: WakeDisposition::Started,
+                                detail: "the session waited for it".to_owned(),
+                            },
+                        );
+                        return Ok(WakeWait::Wake {
+                            unread: unread.len(),
+                            last: last.id,
+                        });
+                    }
+                    if tokio::time::Instant::now() < deadline {
+                        continue;
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(WakeWait::Timeout);
+            }
+            match tokio::time::timeout(WAKER_TICK, events.recv()).await {
+                Ok(Ok(delivery)) => check |= delivery.recipients.contains(&mailbox),
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => check = true,
+                Ok(Err(broadcast::error::RecvError::Closed)) => return Ok(WakeWait::Timeout),
+                Err(_) => {}
+            }
+            if replaced() {
+                return Ok(WakeWait::Replaced);
+            }
+        }
+    }
+
+    /// Returns `true` when the limits allow a wake, and the session does not wait for its mail.
+    fn can_wake(&self, mailbox: &str) -> Result<bool, BridgeError> {
+        Ok(!lock(&self.listeners).waits.contains_key(mailbox)
+            && self.suppression(mailbox, SELF_WAKE)?.is_none())
+    }
+
+    /// Keeps that the session of a mailbox woke for its mail up to the message `last`. Without it,
+    /// the next wait wakes the session for the same mail: a wake can be lost on its way.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the caller cannot act for the mailbox, or the database fails.
+    pub fn wake_delivered(
+        &self,
+        caller: &Caller,
+        mailbox_raw: &str,
+        last: i64,
+    ) -> Result<(), BridgeError> {
+        let mailbox = self.acting_mailbox(caller, mailbox_raw, "mailbox")?;
+        let last = last.max(self.woken(&mailbox)?);
+        lock(&self.db).execute(
+            "INSERT INTO settings(key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = ?2, updated_at = ?3",
+            params![format!("{WOKEN}{mailbox}"), last.to_string(), iso_now()],
+        )?;
+        Ok(())
+    }
+
+    /// The newest message that a mailbox woke for. It is in the database: after a restart of the
+    /// daemon, the same mail wakes nobody again.
+    fn woken(&self, mailbox: &str) -> Result<i64, BridgeError> {
+        let value: Option<String> = lock(&self.db)
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [format!("{WOKEN}{mailbox}")],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value.and_then(|value| value.parse().ok()).unwrap_or(0))
+    }
+
+    /// The unread messages that came after the last wake of the mailbox.
+    fn unread_after_wake(&self, mailbox: &str) -> Result<Vec<MessageRow>, BridgeError> {
+        let woken = self.woken(mailbox)?;
+        let mut unread = self.unread_of(mailbox)?;
+        unread.retain(|message| message.id > woken);
+        Ok(unread)
+    }
+
     /// Keeps the online or offline state that the hooks of a session send.
     ///
     /// # Errors
@@ -1626,6 +1813,20 @@ impl Bridge {
         target: &WakeTarget,
     ) -> Result<Option<String>, BridgeError> {
         let common = target.common();
+        self.suppression(
+            recipient,
+            WakeLimits {
+                debounce_seconds: common.debounce_seconds,
+                max_per_hour: common.max_wakes_per_hour,
+            },
+        )
+    }
+
+    fn suppression(
+        &self,
+        recipient: &str,
+        limits: WakeLimits,
+    ) -> Result<Option<String>, BridgeError> {
         let now = SystemTime::now();
         let hour_ago = iso(now - Duration::from_hours(1));
         let db = lock(&self.db);
@@ -1634,13 +1835,13 @@ impl Bridge {
             params![recipient, hour_ago],
             |row| row.get(0),
         )?;
-        if last_hour >= i64::from(common.max_wakes_per_hour) {
+        if last_hour >= i64::from(limits.max_per_hour) {
             return Ok(Some(format!(
                 "wake-suppressed: {last_hour} wakes in the last hour (cap {})",
-                common.max_wakes_per_hour
+                limits.max_per_hour
             )));
         }
-        let cutoff = iso(now - Duration::from_secs(u64::from(common.debounce_seconds)));
+        let cutoff = iso(now - Duration::from_secs(u64::from(limits.debounce_seconds)));
         let recent: i64 = db.query_row(
             "SELECT COUNT(*) FROM wakes WHERE recipient = ?1 AND created_at > ?2 AND ok = 1",
             params![recipient, cutoff],
@@ -1649,7 +1850,7 @@ impl Bridge {
         Ok((recent > 0).then(|| {
             format!(
                 "wake-debounced (last wake < {}s ago)",
-                common.debounce_seconds
+                limits.debounce_seconds
             )
         }))
     }
@@ -1661,6 +1862,9 @@ impl Bridge {
     /// mailbox wakes its own session. The fixed `opencode` mailbox of v1 clients wakes the most
     /// recent session.
     fn maybe_wake(self: &Arc<Self>, recipient: &str) -> String {
+        if lock(&self.wakers).contains_key(recipient) {
+            return "wake-session: it waits for its mail".to_owned();
+        }
         let is_codex = codex_session::is_canonical_mailbox(recipient);
         let is_opencode_session = opencode_session::is_session_mailbox(recipient);
         let key = if is_codex {

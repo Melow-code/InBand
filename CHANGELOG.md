@@ -1,5 +1,49 @@
 # Changelog
 
+## 2.2.0
+
+Added
+
+- A new Windows setup: one window, in French or in English, that connects the
+  agents and needs no command. It shows the real state of each agent, and a
+  second run updates or repairs. The Start menu and the Apps list open it. The
+  silent switches of Inno Setup stay.
+- The setup refuses a start "as administrator", also with a silent switch: it does
+  nothing, and its exit code is 11. 2.1.0 accepted it. An administrator over SSH, or
+  a task with the highest privileges, can get 11 too: use an account without these
+  rights. An account that always has them (UAC off, the built-in administrator) can
+  use `InBand-Setup.exe`, but not winget: winget refuses every elevated shell. The
+  silent uninstall (`unins000.exe /VERYSILENT`) does not refuse.
+- The state `off` of an agent: you turned InBand off in Codex with `enabled = false`.
+  It stays off, also when the path of InBand changes.
+- Claude Code wakes an idle session for its mail without
+  `--dangerously-load-development-channels`, with a background `Stop` hook. The
+  wake has no text of the mail, and has limits.
+- OpenCode 2: the tools, the team commands and the wakes, without a port.
+- `inband install --json` and `--events`, and `inband agents`.
+
+Changed
+
+- The install writes the Codex MCP server in `config.toml` itself, so it needs no
+  Codex CLI. A TOML parser checks the file, and the other settings stay as they are.
+- A daemon that does not answer, or that nothing starts, is a failed install, unless
+  you ask for `--no-service`.
+- On Windows, the Claude Code hook has no quotes, or is in the exec form.
+- The waiting hook needs Claude Code 2.1.290.
+
+Fixed
+
+- The hooks of Claude Code did not run on Windows without Git Bash.
+- `inband uninstall` removes the files of every release also without a record of the
+  install, and keeps the directories that the install did not make.
+- A command or a plugin of InBand that you changed is never lost: the install copies
+  it before it writes its own, and the uninstall keeps it.
+- Without `claude`, the install changes `~/.claude.json` without a rewrite, after a
+  copy. It starts again when Claude Code wrote the file in between.
+- `inband uninstall` does not ask to run the binary that it removed.
+- The install finds `claude` and `codex` in `~/.local/bin` and, on Windows, in the
+  directory of npm, when they are not on the `PATH`.
+
 ## 2.1.0 (2026-11-28)
 
 Added

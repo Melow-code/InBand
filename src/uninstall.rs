@@ -10,12 +10,15 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::assets::{ClientDirs, is_written_by_inband};
+use crate::agents::claude_config;
+use crate::assets::{ClientDirs, is_published, is_written_by_inband};
+use crate::codex_config::{self, CodexConfigError};
 use crate::config::EnvMap;
 use crate::install::{
-    InstallError, Report, Runner, data_dir, has_v1_hook, io_error, is_codex_table, is_our_hook,
-    json_text, keep_line_ends, package_binary, read_json, read_optional, remove_hooks, write_file,
+    InstallError, Report, Runner, codex_error, data_dir, has_v1_hook, io_error, is_our_hook,
+    json_text, package_binary, read_json, read_optional, remove_hooks, replace_if_same, write_file,
 };
+use crate::json_edit;
 use crate::record;
 use crate::service::{
     DAEMON_LOG, Manager, START_LOCK, STATE_FILE, Service, read_state, write_state,
@@ -78,8 +81,13 @@ pub fn uninstall(options: &UninstallOptions, runner: &dyn Runner) -> Report {
     let settings = dirs.claude.join("settings.json");
     let result = remove_client_hooks(&service, &settings, "claude", &mut report);
     check(result, &mut report);
-    remove_files(&dirs, &dirs.claude, &mut report);
-    let result = remove_claude_server(&claude_config(home, &options.env), runner, &mut report);
+    remove_files(&data, &dirs, &dirs.claude, &mut report);
+    let result = remove_claude_server(
+        &data,
+        &claude_config(home, &options.env),
+        runner,
+        &mut report,
+    );
     check(result, &mut report);
 
     report.step("Codex");
@@ -90,7 +98,7 @@ pub fn uninstall(options: &UninstallOptions, runner: &dyn Runner) -> Report {
     check(result, &mut report);
 
     report.step("OpenCode");
-    remove_files(&dirs, &dirs.opencode(), &mut report);
+    remove_files(&data, &dirs, &dirs.opencode(), &mut report);
     for name in ["opencode.json", "opencode.jsonc"] {
         let result = keep_v1_backup(&data, &dirs.opencode().join(name), &mut report);
         check(result, &mut report);
@@ -110,7 +118,9 @@ pub fn uninstall(options: &UninstallOptions, runner: &dyn Runner) -> Report {
         report.say(format!("kept {}: remove it with {hint}", binary.display()));
     }
     if report.failures.is_empty() {
-        let result = forget_binary(&data);
+        let result = forget_binary(&data)
+            .and_then(|()| record::remove_dirs(&data))
+            .and_then(|()| record::forget_version(&data));
         check(result, &mut report);
     }
 
@@ -220,7 +230,7 @@ fn without_empty_hooks(value: &Value) -> Value {
 fn remove_backup(data: &Path, path: &Path, report: &mut Report) -> Result<(), InstallError> {
     let copy = record::backup_path(data, path)?;
     if let Some(text) = record::backup(data, path)? {
-        let v1 = has_v1_hook(&text) || text.lines().any(is_codex_table);
+        let v1 = has_v1_hook(&text) || codex_config::has_any_server(&text);
         if v1 {
             report.say(format!(
                 "kept {}: the configuration of InBand v1",
@@ -252,27 +262,15 @@ fn keep_v1_backup(data: &Path, path: &Path, report: &mut Report) -> Result<(), I
     record::forget(data, Some(path))
 }
 
-/// Removes the commands and the plugin of InBand that are in `directory`.
-fn remove_files(dirs: &ClientDirs, directory: &Path, report: &mut Report) {
+/// Removes the commands and the plugin that the install made in `directory`. A file of InBand that
+/// was there before the install comes back as it was.
+fn remove_files(data: &Path, dirs: &ClientDirs, directory: &Path, report: &mut Report) {
     let mut removed = 0;
     for file in dirs.managed_files() {
-        if !file.path.starts_with(directory) {
-            continue;
+        if file.path.starts_with(directory) {
+            let result = remove_managed(data, &file.path, &mut removed, report);
+            check(result, report);
         }
-        let result = read_optional(&file.path).and_then(|text| {
-            let Some(text) = text else { return Ok(()) };
-            if !is_written_by_inband(&text) {
-                report.say(format!("{} is yours, left untouched", file.path.display()));
-                return Ok(());
-            }
-            remove_file(&file.path).map_err(io_error(&file.path))?;
-            removed += 1;
-            if let Some(parent) = file.path.parent() {
-                remove_empty_dir(parent);
-            }
-            Ok(())
-        });
-        check(result, report);
     }
     report.say(if removed == 0 {
         "no command or plugin to remove".to_owned()
@@ -281,53 +279,120 @@ fn remove_files(dirs: &ClientDirs, directory: &Path, report: &mut Report) {
     });
 }
 
+fn remove_managed(
+    data: &Path,
+    path: &Path,
+    removed: &mut usize,
+    report: &mut Report,
+) -> Result<(), InstallError> {
+    let before = record::backup(data, path)?;
+    // A plugin names the binary, which goes: OpenCode must not load it any more.
+    let is_plugin = path.extension().is_some_and(|extension| extension == "js");
+    if let Some(text) = read_optional(path)? {
+        if !is_written_by_inband(&text) {
+            report.say(format!("{} is yours, left untouched", path.display()));
+        } else if is_published(&text) {
+            remove_file(path).map_err(io_error(path))?;
+            *removed += 1;
+        } else if is_plugin {
+            let copy = record::free_copy(path);
+            std::fs::rename(path, &copy).map_err(io_error(path))?;
+            report.say(format!(
+                "the plugin that you changed is now {}",
+                copy.display()
+            ));
+        } else {
+            report.say(format!(
+                "{} has your changes, left untouched",
+                path.display()
+            ));
+        }
+    }
+    if let Some(before) = before {
+        let copy = record::backup_path(data, path)?;
+        if is_plugin {
+            report.say(format!(
+                "kept {}: the plugin that you changed",
+                copy.display()
+            ));
+        } else if path.exists() {
+            report.say(format!("kept {}: another of your changes", copy.display()));
+        } else {
+            write_file(path, &before, None)?;
+            remove_file(&copy).map_err(io_error(&copy))?;
+            report.say(format!("{} is your changed one again", path.display()));
+        }
+    }
+    record::forget(data, Some(path))
+}
+
 /// Removes a directory that the installer can have made, when it is empty. A directory with files
 /// of the user fails here, and stays.
 fn remove_empty_dir(dir: &Path) {
     let _ = std::fs::remove_dir(dir);
 }
 
-/// The file where Claude Code keeps the MCP servers of the user.
-fn claude_config(home: &Path, env: &EnvMap) -> PathBuf {
-    env.get("CLAUDE_CONFIG_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map_or_else(|| home.to_owned(), PathBuf::from)
-        .join(".claude.json")
-}
-
 /// Removes the MCP server `inband` of Claude Code when it runs the shim. v1 had a server with the
 /// same name, at an URL.
 fn remove_claude_server(
+    data: &Path,
     path: &Path,
     runner: &dyn Runner,
     report: &mut Report,
 ) -> Result<(), InstallError> {
-    let (before, mut config) = read_json(path)?;
+    let (_, config) = read_json(path)?;
     let Some(server) = config["mcpServers"].get("inband") else {
         report.say("no MCP server inband");
-        return Ok(());
+        return remove_backup(data, path, report);
     };
     if server["args"][0] != "shim" {
         report.say("the MCP server inband does not run the shim, left untouched");
-        return Ok(());
+        return remove_backup(data, path, report);
     }
     if let Some(claude) = runner.find("claude") {
+        // It can write the file while a session runs.
         let args = ["mcp", "remove", "--scope", "user", "inband"];
         let (ok, output) = runner.run(&claude, &args);
-        if ok {
-            report.say("MCP server inband removed");
-        } else {
+        if !ok {
             report.fail(format!("claude mcp remove failed: {}", output.trim()));
+            return Ok(());
         }
-        return Ok(());
     }
-    // Claude Code is gone, or its program is not on the PATH: the file is not in use.
-    if let Some(servers) = config["mcpServers"].as_object_mut() {
-        servers.shift_remove("inband");
+    remove_claude_member(data, path)?;
+    report.say("MCP server inband removed");
+    remove_backup(data, path, report)
+}
+
+/// Removes the server from the file of Claude Code, and what the install added around it. The other
+/// bytes stay. It starts again when Claude Code wrote the file in between.
+fn remove_claude_member(data: &Path, path: &Path) -> Result<(), InstallError> {
+    for _ in 0..REMOVE_TRIES {
+        let Some(before) = read_optional(path)? else {
+            return Ok(());
+        };
+        let Some(mut after) = json_edit::remove(&before, &["mcpServers"], "inband") else {
+            return Ok(());
+        };
+        let config: Value = serde_json::from_str(&after).unwrap_or_default();
+        if config["mcpServers"]
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+            && (record::has_added_servers(data, path)? || record::is_created(data, path)?)
+        {
+            after = json_edit::remove(&after, &[], "mcpServers").unwrap_or(after);
+        }
+        let empty = after.trim() == "{}" && record::is_created(data, path)?;
+        if replace_if_same(path, Some(&before), &after)? {
+            if empty {
+                remove_file(path).map_err(io_error(path))?;
+            }
+            return Ok(());
+        }
     }
-    write_file(path, &json_text(before.as_deref(), &config), None)?;
-    report.say(format!("MCP server inband removed from {}", path.display()));
-    Ok(())
+    Err(InstallError::Invalid(format!(
+        "{} changes all the time: close Claude Code, then try again",
+        path.display()
+    )))
 }
 
 /// Removes the MCP server `inband` of Codex when it runs the shim, with its approval setting. The
@@ -342,10 +407,8 @@ fn remove_codex_server(
         report.say("no MCP server inband");
         return remove_backup(data, path, report);
     };
-    let lines: Vec<&str> = text.lines().collect();
-    let header = lines.iter().position(|line| is_codex_table(line));
     let original = if record::is_as_installed(data, path, &text)? {
-        record::backup(data, path)?.filter(|text| !text.lines().any(is_codex_table))
+        record::backup(data, path)?.filter(|text| !codex_config::has_any_server(text))
     } else {
         None
     };
@@ -355,106 +418,43 @@ fn remove_codex_server(
             "MCP server inband removed, {} is as before the install",
             path.display()
         ));
-    } else if let Some(start) = header {
-        let end = table_end(&lines, start);
-        if lines[start..end]
-            .iter()
-            .any(|line| line.contains("\"shim\""))
-        {
-            let mut kept = without_codex_tables(&lines).join("\n");
-            if text.ends_with('\n') && !kept.is_empty() {
-                kept.push('\n');
-            }
-            if kept.trim().is_empty() && record::is_created(data, path)? {
-                remove_file(path).map_err(io_error(path))?;
-            } else {
-                write_file(path, &keep_line_ends(Some(&text), kept), None)?;
-            }
-            report.say(format!("MCP server inband removed from {}", path.display()));
-        } else {
-            report.say("the MCP server inband does not run the shim, left untouched");
-        }
-    } else if text.lines().any(is_codex_key) && text.contains("\"shim\"") {
-        // Codex keeps the servers of some users in another form, for example an inline table.
-        let Some(codex) = runner.find("codex") else {
-            report.fail(format!(
-                "{} names inband in a form that this command does not change: remove it there",
-                path.display()
-            ));
-            return Ok(());
-        };
-        let (ok, output) = runner.run(&codex, &["mcp", "remove", "inband"]);
-        if ok {
+        return remove_backup(data, path, report);
+    }
+    match codex_config::without_server(&text) {
+        Ok(Some(kept)) if kept.trim().is_empty() && record::is_created(data, path)? => {
+            remove_file(path).map_err(io_error(path))?;
             report.say("MCP server inband removed");
-        } else {
-            report.fail(format!("codex mcp remove inband failed: {}", output.trim()));
-            return Ok(());
         }
-    } else {
-        report.say("no MCP server inband");
+        Ok(Some(kept)) => {
+            write_file(path, &kept, None)?;
+            report.say(format!("MCP server inband removed from {}", path.display()));
+        }
+        // A file that does not name InBand needs no change, whatever is wrong in it.
+        Err(CodexConfigError::NotToml) if !text.contains("inband") => {
+            report.say("no MCP server inband");
+        }
+        Ok(None) => report.say(if codex_config::has_any_server(&text) {
+            "the MCP server inband does not run the shim, left untouched"
+        } else {
+            "no MCP server inband"
+        }),
+        // The program of Codex can change a form that this command does not.
+        Err(error) => {
+            let Some(codex) = runner
+                .find("codex")
+                .filter(|_| error == CodexConfigError::Form)
+            else {
+                return Err(codex_error(path, &error));
+            };
+            let (ok, output) = runner.run(&codex, &["mcp", "remove", "inband"]);
+            if !ok {
+                report.fail(format!("codex mcp remove inband failed: {}", output.trim()));
+                return Ok(());
+            }
+            report.say("MCP server inband removed");
+        }
     }
     remove_backup(data, path, report)
-}
-
-fn is_codex_part(line: &str) -> bool {
-    let line = line.trim();
-    is_codex_table(line)
-        || line.starts_with("[mcp_servers.inband.")
-        || line.starts_with("[mcp_servers.\"inband\".")
-}
-
-/// Returns `true` for a line that sets the server `inband` without a table header.
-fn is_codex_key(line: &str) -> bool {
-    let line: String = line
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
-        .collect();
-    [
-        "inband={",
-        "inband.",
-        "mcp_servers.inband=",
-        "mcp_servers.inband.",
-        "mcp_servers={inband=",
-    ]
-    .iter()
-    .any(|start| line.starts_with(start))
-        || (line.starts_with("mcp_servers={") && line.contains(",inband="))
-}
-
-/// The line after the last setting of the table that starts at `start`. The blank lines and the
-/// comments before the next table belong to that table.
-fn table_end(lines: &[&str], start: usize) -> usize {
-    let next = lines[start + 1..]
-        .iter()
-        .position(|line| line.trim_start().starts_with('['))
-        .map_or(lines.len(), |offset| start + 1 + offset);
-    lines[start..next]
-        .iter()
-        .rposition(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
-        .map_or(start + 1, |offset| start + offset + 1)
-}
-
-/// The lines without the tables of InBand. One blank line goes with each table.
-fn without_codex_tables<'a>(lines: &[&'a str]) -> Vec<&'a str> {
-    let mut kept: Vec<&str> = Vec::new();
-    let mut index = 0;
-    while index < lines.len() {
-        if !is_codex_part(lines[index]) {
-            kept.push(lines[index]);
-            index += 1;
-            continue;
-        }
-        index = table_end(lines, index);
-        let blank = |line: Option<&&str>| line.is_none_or(|line| line.trim().is_empty());
-        if blank(lines.get(index)) {
-            if kept.is_empty() {
-                index += 1;
-            } else if blank(kept.last()) {
-                kept.pop();
-            }
-        }
-    }
-    kept
 }
 
 /// Removes a file. A missing file is not an error. Windows can hold a file for a moment after its
@@ -586,7 +586,7 @@ fn remove_data(data: &Path, options: &UninstallOptions, report: &mut Report) {
     if !options.purge {
         report.say(if data.exists() {
             format!(
-                "kept {} (tokens, configuration, mail). Run again with --purge to remove it",
+                "kept {} (tokens, configuration, mail). Delete this directory to remove them",
                 data.display()
             )
         } else {
@@ -595,10 +595,7 @@ fn remove_data(data: &Path, options: &UninstallOptions, report: &mut Report) {
         return;
     }
     if !report.failures.is_empty() {
-        report.say(format!(
-            "kept {}: a step failed. Run again with --purge",
-            data.display()
-        ));
+        report.say(format!("kept {}: a step failed", data.display()));
         return;
     }
     remove_reminders(&options.env);

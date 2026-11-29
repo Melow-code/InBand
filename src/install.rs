@@ -10,10 +10,13 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use crate::agents::{Agent, AgentReport, EventSink, Setup, claude_config, is_claude_server};
 use crate::assets::{
-    ClientDirs, TEAM_COMMANDS, is_v1_lead, is_v1_team_command, is_written_by_inband,
+    ClientDirs, TEAM_COMMANDS, is_published, is_v1_lead, is_v1_team_command, is_written_by_inband,
 };
+use crate::codex_config::{self, CodexConfigError};
 use crate::config::{EnvMap, load_bridge_config};
+use crate::json_edit;
 use crate::platform::{self, Access};
 use crate::record;
 use crate::service::{Manager, Service};
@@ -56,8 +59,6 @@ const V1_CODEX_MESSAGES: [&str; 4] = [
     "Registering the agent-bridge mailbox",
     "Checking the agent-bridge mailbox",
 ];
-const CODEX_TABLE: &str = "[mcp_servers.inband]";
-const CODEX_APPROVE: &str = "default_tools_approval_mode = \"approve\"";
 /// The port of the daemon when `config.json` names none.
 pub(crate) const DEFAULT_PORT: u16 = 7447;
 
@@ -100,16 +101,53 @@ pub trait Runner {
     fn port_in_use(&self, port: u16) -> bool;
     /// The command line and the environment of a process of this user.
     fn process(&self, id: u32) -> Option<platform::ProcessInfo>;
+    /// Returns `true` when a process of this agent runs.
+    fn is_running(&self, agent: Agent) -> bool {
+        let _ = agent;
+        false
+    }
 }
 
 /// The real programs of this machine.
 pub struct SystemRunner {
     pub path: Option<String>,
+    /// Where the installers of the clients put their programs. A client can be there without being
+    /// on the `PATH` of a program that the desktop started.
+    pub program_dirs: Vec<PathBuf>,
+}
+
+impl SystemRunner {
+    /// The programs that this environment finds.
+    #[must_use]
+    pub fn from_env(env: &EnvMap) -> Self {
+        let home = env.get("HOME").filter(|home| !home.is_empty());
+        let mut program_dirs: Vec<PathBuf> = home
+            .map(|home| Path::new(home).join(".local").join("bin"))
+            .into_iter()
+            .collect();
+        if cfg!(windows) {
+            let npm = env
+                .iter()
+                .find(|(name, value)| name.eq_ignore_ascii_case("APPDATA") && !value.is_empty());
+            program_dirs.extend(npm.map(|(_, dir)| Path::new(dir).join("npm")));
+        }
+        Self {
+            path: env.get("PATH").cloned(),
+            program_dirs,
+        }
+    }
 }
 
 impl Runner for SystemRunner {
     fn find(&self, program: &str) -> Option<PathBuf> {
-        platform::find_executable(self.path.as_deref()?, program)
+        let on_path = self
+            .path
+            .as_deref()
+            .and_then(|path| platform::find_executable(path, program));
+        on_path.or_else(|| {
+            let dirs = std::env::join_paths(&self.program_dirs).ok()?;
+            platform::find_executable(dirs.to_str()?, program)
+        })
     }
 
     /// Runs the program without a shell, with an empty input.
@@ -146,6 +184,12 @@ impl Runner for SystemRunner {
     fn process(&self, id: u32) -> Option<platform::ProcessInfo> {
         platform::process_info(id)
     }
+
+    fn is_running(&self, agent: Agent) -> bool {
+        platform::command_lines()
+            .iter()
+            .any(|args| agent.is_process(args))
+    }
 }
 
 pub struct InstallOptions {
@@ -167,6 +211,10 @@ pub struct InstallOptions {
 /// What the installer did, step by step, and what the user must still do.
 #[derive(Default)]
 pub struct Report {
+    /// What happened to each agent, in the order of [`Agent::ALL`].
+    pub agents: Vec<AgentReport>,
+    /// Receives each event of the install as it happens, see [`crate::agents`].
+    pub events: Option<EventSink>,
     pub lines: Vec<String>,
     /// What the user still has to do.
     pub todo: Vec<String>,
@@ -179,6 +227,8 @@ pub struct Report {
     /// Another program holds the port of the daemon: an answer there is not an answer of the new
     /// daemon.
     pub port_taken: bool,
+    /// This machine has no service manager: the user starts the daemon.
+    pub no_manager: bool,
 }
 
 impl Report {
@@ -188,6 +238,12 @@ impl Report {
 
     pub(crate) fn say(&mut self, line: impl Into<String>) {
         self.lines.push(format!("  {}", line.into()));
+    }
+
+    pub(crate) fn event(&self, event: &Value) {
+        if let Some(sink) = &self.events {
+            sink(event);
+        }
     }
 
     /// Reports a failed step. The other steps still run.
@@ -209,6 +265,20 @@ impl Report {
 /// Returns an error when a file cannot be read or written, or when the configuration is not valid.
 pub fn install(options: &InstallOptions, runner: &dyn Runner) -> Result<Report, InstallError> {
     let mut report = Report::default();
+    install_into(options, runner, &mut report)?;
+    Ok(report)
+}
+
+/// Installs, as [`install`] does, and writes in a report that the caller made.
+///
+/// # Errors
+///
+/// As [`install`].
+pub fn install_into(
+    options: &InstallOptions,
+    runner: &dyn Runner,
+    report: &mut Report,
+) -> Result<(), InstallError> {
     let home = &options.home;
     let data = data_dir(home, &options.env);
     create_private_dir(&data)?;
@@ -252,7 +322,7 @@ pub fn install(options: &InstallOptions, runner: &dyn Runner) -> Result<Report, 
         runner,
     };
     if kept.is_none() {
-        service.add_to_path(&mut report);
+        service.add_to_path(report);
     }
 
     if options.client_only {
@@ -261,53 +331,40 @@ pub fn install(options: &InstallOptions, runner: &dyn Runner) -> Result<Report, 
         report.say("tokens.env found, no token generated");
     } else {
         report.step("Writing tokens.env");
-        write_tokens(&data, &mut report)?;
+        write_tokens(&data, report)?;
         report.step("Writing config.json");
-        report.port = Some(write_config(&data, runner, &options.env, &mut report)?);
+        report.port = Some(write_config(&data, runner, &options.env, report)?);
     }
 
-    report.step("Claude Code");
-    if client_present(&dirs.claude, "claude", runner) {
-        let result = install_claude(&dirs, &data, &binaries, runner, &mut report);
-        check(result, &mut report);
-    } else {
-        report.say("not found, skipped");
-    }
-    report.step("Codex");
-    if client_present(&dirs.codex, "codex", runner) {
-        let result = install_codex(&dirs, &data, &binaries, runner, &mut report);
-        check(result, &mut report);
-    } else {
-        report.say("not found, skipped");
-    }
-    report.step("OpenCode");
-    if client_present(&dirs.opencode(), "opencode", runner) {
-        let result = install_opencode(&dirs, &data, &mut report);
-        check(result, &mut report);
-    } else {
-        report.say("not found, skipped");
+    let updated = record::is_other_version(&state);
+    let setup = Setup {
+        home,
+        env: &options.env,
+        dirs: &dirs,
+        data: &data,
+        binaries: &binaries,
+        runner,
+        form: std::cell::OnceCell::new(),
+    };
+    for agent in Agent::ALL {
+        let done = setup.agent(agent, updated, report);
+        report.event(&done.event());
+        report.agents.push(done);
     }
 
     if options.service && !options.client_only {
         report.step("Daemon service");
-        service.install(&mut report)?;
+        report.event(&json!({ "event": "daemon-start" }));
+        service.install(report)?;
     } else if !options.client_only {
-        service.say_not_restarted(&mut report);
+        service.say_not_restarted(report);
     }
     if options.client_only {
         report.todo.push(format!(
             "The agents here expect the daemon on 127.0.0.1:{DEFAULT_PORT}. Forward it from the daemon host, for example: ssh -N -R 127.0.0.1:{DEFAULT_PORT}:127.0.0.1:{DEFAULT_PORT} <this machine>"
         ));
     }
-    Ok(report)
-}
-
-/// Puts the error of a client in the report. The other steps still run: the binary is already the
-/// new one, and the daemon must restart on it.
-fn check(result: Result<(), InstallError>, report: &mut Report) {
-    if let Err(error) = result {
-        report.fail(error.to_string());
-    }
+    record::set_version(&data)
 }
 
 /// The data directory: `$INBAND_HOME`, else the default of this system.
@@ -353,7 +410,7 @@ pub fn package_binary(source: &Path) -> Option<PathBuf> {
 
 /// Returns `true` when the configuration directory or the program of a client exists. Some clients
 /// create their directory only at their first start.
-fn client_present(dir: &Path, program: &str, runner: &dyn Runner) -> bool {
+pub(crate) fn client_present(dir: &Path, program: &str, runner: &dyn Runner) -> bool {
     dir.is_dir() || runner.find(program).is_some()
 }
 
@@ -365,6 +422,8 @@ fn create_dir(dir: &Path) -> Result<(), InstallError> {
     std::fs::create_dir_all(dir).map_err(io_error(dir))
 }
 
+/// The tries to change a file that another program writes at the same time.
+const CHANGE_TRIES: u32 = 5;
 /// The links that [`link_target`] follows: more is a loop.
 const MAX_LINKS: u32 = 40;
 
@@ -390,6 +449,17 @@ pub(crate) fn write_file(
     text: &str,
     access: Option<Access>,
 ) -> Result<(), InstallError> {
+    write_file_if(path, text, access, || Ok(true)).map(drop)
+}
+
+/// Writes a file as [`write_file`] does, when `is_right` is true just before the new file takes the
+/// place of the old one. Returns `false` when it did not.
+fn write_file_if(
+    path: &Path,
+    text: &str,
+    access: Option<Access>,
+    is_right: impl FnOnce() -> Result<bool, InstallError>,
+) -> Result<bool, InstallError> {
     let link = path;
     let path = &link_target(link).map_err(io_error(link))?;
     // The errors name the file that does not change, not the temporary one, and not the way of a
@@ -416,9 +486,15 @@ pub(crate) fn write_file(
             Some(access) => platform::set_access(&temporary, access),
             None => platform::copy_access(path, &temporary),
         })
-        .and_then(|()| std::fs::rename(&temporary, path))
-        .map_err(io_error(shown));
-    if written.is_err() {
+        .map_err(io_error(shown))
+        .and_then(|()| is_right())
+        .and_then(|right| {
+            if right {
+                std::fs::rename(&temporary, path).map_err(io_error(shown))?;
+            }
+            Ok(right)
+        });
+    if !matches!(written, Ok(true)) {
         // The first error is the useful one.
         let _ = std::fs::remove_file(&temporary);
     }
@@ -477,7 +553,7 @@ fn write_json(
         record::write_backup(data, path, before)?;
     }
     if let Some(parent) = path.parent() {
-        create_dir(parent)?;
+        record::create_dir(data, parent)?;
     }
     write_file(path, &text, None)?;
     Ok(true)
@@ -503,7 +579,7 @@ fn write_hooks(
         Some(before) => record::write_backup(data, path, before)?,
     }
     if let Some(parent) = path.parent() {
-        create_dir(parent)?;
+        record::create_dir(data, parent)?;
     }
     write_file(path, &text, None)?;
     Ok(true)
@@ -537,8 +613,26 @@ pub(crate) fn is_our_hook(command: &str, client: &str, binaries: &[PathBuf]) -> 
     let Some(program) = one_word(program) else {
         return false;
     };
+    let slashes = |text: &str| text.replace('\\', "/");
+    if binaries
+        .iter()
+        .any(|binary| slashes(&binary.display().to_string()) == slashes(&program))
+    {
+        return true;
+    }
     let name = program.rsplit(['/', '\\']).next().unwrap_or(&program);
     name == "inband" || name.eq_ignore_ascii_case("inband.exe")
+}
+
+/// Returns the command of a hook as one text. The exec form has its arguments apart.
+fn hook_text(hook: &Value) -> Option<String> {
+    let command = hook["command"].as_str()?;
+    let Some(args) = hook.get("args").and_then(Value::as_array) else {
+        return Some(command.to_owned());
+    };
+    let args: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
+    let program = platform::shell_quote(Path::new(command));
+    Some(format!("{program} {}", args.join(" ")))
 }
 
 /// The hook command that the installer writes.
@@ -584,7 +678,7 @@ pub(crate) fn remove_hooks(settings: &mut Value, is_ours: impl Fn(&str) -> bool)
                 return true;
             };
             let before = list.len();
-            list.retain(|hook| !hook["command"].as_str().is_some_and(&is_ours));
+            list.retain(|hook| !hook_text(hook).as_deref().is_some_and(&is_ours));
             removed += before - list.len();
             !(list.is_empty() && before > 0)
         });
@@ -888,14 +982,28 @@ fn set_hooks(
     removed
 }
 
-/// Writes a file of InBand. A file that InBand did not write stays. Returns `false` in that case.
-fn write_owned(path: &Path, text: &str, report: &mut Report) -> Result<bool, InstallError> {
-    if let Some(existing) = read_optional(path)? {
-        if existing == text {
-            return Ok(true);
-        }
-        let v1 = is_v1_lead(&existing) && path.file_name().is_some_and(|name| name == "lead.md");
-        if !v1 && !is_written_by_inband(&existing) {
+/// What [`write_owned`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Written {
+    Changed,
+    Same,
+    /// The file of the user stays.
+    Kept,
+}
+
+/// Writes a file of InBand. A file that InBand did not write stays. Records what was there before,
+/// for the uninstall.
+fn write_owned(
+    setup: &Setup<'_>,
+    path: &Path,
+    text: &str,
+    report: &mut Report,
+) -> Result<Written, InstallError> {
+    let data = setup.data;
+    let existing = read_optional(path)?;
+    if let Some(existing) = &existing {
+        let v1 = is_v1_lead(existing) && path.file_name().is_some_and(|name| name == "lead.md");
+        if existing != text && !v1 && !is_written_by_inband(existing) {
             report.say(format!(
                 "{} is yours, left untouched: the file of InBand is NOT installed there",
                 path.display()
@@ -904,40 +1012,88 @@ fn write_owned(path: &Path, text: &str, report: &mut Report) -> Result<bool, Ins
                 "To use InBand there, move your file {}, then run inband install again",
                 path.display()
             ));
-            return Ok(false);
+            return Ok(Written::Kept);
         }
         if v1 {
             set_aside(path, report)?;
+            record::created(data, path)?;
+        } else if is_published(existing) {
+            // The record of an earlier install can be lost, and 2.1.0 and 2.0.0 wrote none.
+            if !record::is_known(data, path)? {
+                record::created(data, path)?;
+            }
+        } else {
+            keep_changed(data, path, existing, report)?;
         }
+    } else {
+        record::created(data, path)?;
+    }
+    if existing.as_deref() == Some(text) {
+        return Ok(Written::Same);
     }
     if let Some(parent) = path.parent() {
-        create_dir(parent)?;
+        record::create_dir(data, parent)?;
     }
     write_file(path, text, None)?;
-    Ok(true)
+    Ok(Written::Changed)
 }
 
-/// Writes the files of InBand that are in `directory`, and reports them.
-fn write_managed(
-    dirs: &ClientDirs,
-    directory: &Path,
+/// Copies a file of InBand that the user changed, before the installer writes its own text again.
+fn keep_changed(
+    data: &Path,
+    path: &Path,
+    text: &str,
     report: &mut Report,
 ) -> Result<(), InstallError> {
-    let mut written = Vec::new();
-    for file in dirs.managed_files() {
-        if file.path.starts_with(directory) && write_owned(&file.path, &file.text, report)? {
+    let copy = match record::backup(data, path)? {
+        Some(kept) if kept == text => return Ok(()),
+        // The copy of an earlier change stays.
+        Some(_) => {
+            let copy = record::free_copy(path);
+            std::fs::copy(path, &copy).map_err(io_error(&copy))?;
+            copy
+        }
+        None => {
+            record::write_backup(data, path, text)?;
+            record::backup_path(data, path)?
+        }
+    };
+    report.say(format!(
+        "{} is the one of InBand again, your changed one is {}",
+        path.display(),
+        copy.display()
+    ));
+    Ok(())
+}
+
+/// Writes the files of InBand that are in `directory`, and reports them. Returns `true` when one
+/// changed.
+fn write_managed(
+    setup: &Setup<'_>,
+    directory: &Path,
+    report: &mut Report,
+) -> Result<bool, InstallError> {
+    let mut installed = Vec::new();
+    let mut changed = false;
+    for file in setup.dirs.managed_files() {
+        if !file.path.starts_with(directory) {
+            continue;
+        }
+        let written = write_owned(setup, &file.path, &file.text, report)?;
+        changed |= written == Written::Changed;
+        if written != Written::Kept {
             let stem = file.path.file_stem().unwrap_or_default().to_string_lossy();
-            written.push(if stem == "inband" {
+            installed.push(if stem == "inband" || stem == "index" {
                 "the plugin".to_owned()
             } else {
                 format!("/{stem}")
             });
         }
     }
-    if !written.is_empty() {
-        report.say(format!("installed: {}", written.join(", ")));
+    if !installed.is_empty() {
+        report.say(format!("installed: {}", installed.join(", ")));
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// Renames a v1 file of InBand, so its client does not read it any more. The user can have changed
@@ -988,39 +1144,51 @@ fn say_backup(data: &Path, path: &Path, report: &mut Report) -> Result<(), Insta
     Ok(())
 }
 
+/// The hooks of Codex: the events, and the hook that the installer writes for each.
+pub(crate) fn codex_events(binary: &Path) -> Vec<(&'static str, Value)> {
+    let hook = |message: &str| {
+        json!({
+            "type": "command",
+            "command": hook_command(binary, "codex"),
+            "statusMessage": message,
+            "timeout": 5,
+        })
+    };
+    vec![
+        ("SessionStart", hook("Registering the inband mailbox")),
+        (
+            "UserPromptSubmit",
+            hook("Checking for an inband team command"),
+        ),
+        ("Stop", hook("Checking the inband mailbox")),
+    ]
+}
+
 /// Writes the Claude Code hooks and commands, and replaces the v1 MCP servers with the shim. v1
-/// used an HTTP server and a separate channel server; the shim does the work of both.
-fn install_claude(
-    dirs: &ClientDirs,
-    data: &Path,
-    binaries: &[PathBuf],
-    runner: &dyn Runner,
-    report: &mut Report,
-) -> Result<(), InstallError> {
-    let (dir, binary) = (&dirs.claude, &dirs.binary);
+/// used an HTTP server and a separate channel server; the shim does the work of both. Returns
+/// `true` when something changed.
+pub(crate) fn install_claude(setup: &Setup<'_>, report: &mut Report) -> Result<bool, InstallError> {
+    let (dir, binary, data) = (&setup.dirs.claude, &setup.dirs.binary, setup.data);
     let settings_path = dir.join("settings.json");
     let (before, mut settings) = read_json(&settings_path)?;
-    let command = hook_command(binary, "claude");
-    let hook = |timeout: u64| json!({ "type": "command", "command": command, "timeout": timeout });
-    let events = [
-        ("SessionStart", hook(10)),
-        ("UserPromptSubmit", hook(10)),
-        ("PostToolUse", hook(5)),
-        ("SessionEnd", hook(5)),
-    ];
-    let is_ours = |command: &str| is_our_hook(command, "claude", binaries);
+    let form = setup.claude_form()?;
+    let events = form.events(binary);
+    let is_ours = |command: &str| is_our_hook(command, "claude", setup.binaries);
     let removed = set_hooks(&mut settings, &events, |hook| {
-        hook["command"]
-            .as_str()
-            .is_some_and(|command| is_ours(command) || is_v1_claude_hook(command))
+        hook_text(hook).is_some_and(|command| is_ours(&command) || is_v1_claude_hook(&command))
     });
-    let changed = write_hooks(data, &settings_path, before.as_deref(), &settings, is_ours)?;
+    let hooks_changed = write_hooks(data, &settings_path, before.as_deref(), &settings, is_ours)?;
     report.say(format!(
         "hooks set in {} ({removed} old hook(s) replaced)",
         settings_path.display()
     ));
-    if changed {
+    if hooks_changed {
         say_backup(data, &settings_path, report)?;
+    }
+    if !form.waits {
+        report
+            .todo
+            .push("Update Claude Code: this version cannot wake an idle session".to_owned());
     }
     let hooks_dir = dir.join("hooks");
     for name in V1_HOOK_FILES {
@@ -1029,8 +1197,26 @@ fn install_claude(
             set_aside(&path, report)?;
         }
     }
-    write_managed(dirs, &dir.join("commands"), report)?;
+    let files_changed = write_managed(setup, &dir.join("commands"), report)?;
+    let server_changed = add_claude_server(setup, report)?;
+    Ok(hooks_changed || files_changed || server_changed)
+}
 
+/// Adds the shim to the MCP servers of Claude Code. The program of Claude Code does it when it is
+/// on this machine: it can write the file while a session runs. Returns `true` when the server
+/// changed.
+fn add_claude_server(setup: &Setup<'_>, report: &mut Report) -> Result<bool, InstallError> {
+    let (binary, data, runner) = (&setup.dirs.binary, setup.data, setup.runner);
+    let path = claude_config(setup.home, setup.env);
+    let (_, config) = read_json(&path)?;
+    let servers = &config["mcpServers"];
+    if is_claude_server(&servers["inband"], binary) && servers.get("inband-channel").is_none() {
+        report.say("MCP server inband is there");
+        return Ok(false);
+    }
+    if !path.exists() {
+        record::created(data, &path)?;
+    }
     let shim = binary.display().to_string();
     if let Some(claude) = runner.find("claude") {
         for old in ["inband-channel", "inband"] {
@@ -1042,24 +1228,79 @@ fn install_claude(
                 "mcp", "add", "--scope", "user", "inband", "--", &shim, "shim",
             ],
         );
-        if ok {
-            report.say("MCP server inband added: the shim of each session");
-        } else {
+        if !ok {
             report.say(format!("claude mcp add failed: {}", output.trim()));
-            report.todo.push(format!(
-                "Run: claude mcp add --scope user inband -- {shim} shim"
-            ));
         }
-    } else {
-        report.todo.push(format!(
-            "Run: claude mcp add --scope user inband -- {shim} shim"
-        ));
     }
-    report.todo.push(
-        "Start Claude Code with --dangerously-load-development-channels server:inband to receive mail as it arrives"
-            .to_owned(),
-    );
-    Ok(())
+    let (_, config) = read_json(&path)?;
+    if !is_claude_server(&config["mcpServers"]["inband"], binary) {
+        let server = json!({ "type": "stdio", "command": shim, "args": ["shim"], "env": {} });
+        let copied = change_claude_config(data, &path, |text| {
+            let mut text = text.to_owned();
+            for old in ["inband-channel", "inband"] {
+                text = json_edit::remove(&text, &["mcpServers"], old).unwrap_or(text);
+            }
+            let added = json_edit::add(&text, &["mcpServers"], "inband", &server.to_string());
+            let servers = json!({ "inband": server }).to_string();
+            added.map(|text| (text, false)).or_else(|| {
+                json_edit::add(&text, &[], "mcpServers", &servers).map(|text| (text, true))
+            })
+        })?;
+        if copied {
+            say_backup(data, &path, report)?;
+        }
+    }
+    report.say("MCP server inband added: the shim of each session");
+    Ok(true)
+}
+
+/// Changes the file of Claude Code when its program cannot. The other bytes stay, and a copy of the
+/// file goes first. Claude Code can write the file at any time, so the change starts again when the
+/// file is not the one that was read. Returns `true` when there is a copy. `change` gives the new
+/// text, and `true` when it adds the object of the servers.
+fn change_claude_config(
+    data: &Path,
+    path: &Path,
+    change: impl Fn(&str) -> Option<(String, bool)>,
+) -> Result<bool, InstallError> {
+    for _ in 0..CHANGE_TRIES {
+        let before = read_optional(path)?;
+        let text = before
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or("{}");
+        let Some((after, adds_servers)) = change(text) else {
+            return Err(InstallError::Invalid(format!(
+                "{} has servers in a form that InBand does not change",
+                path.display()
+            )));
+        };
+        if let Some(before) = &before {
+            record::write_backup(data, path, before)?;
+        }
+        if replace_if_same(path, before.as_deref(), &after)? {
+            if adds_servers {
+                record::added_servers(data, path)?;
+            }
+            return Ok(before.is_some());
+        }
+    }
+    Err(InstallError::Invalid(format!(
+        "{} changes all the time: close Claude Code, then try again",
+        path.display()
+    )))
+}
+
+/// Writes a file when it is still as it was read: just before the new file takes its place, it is
+/// read again. Returns `false` when it changed.
+pub(crate) fn replace_if_same(
+    path: &Path,
+    before: Option<&str>,
+    after: &str,
+) -> Result<bool, InstallError> {
+    write_file_if(path, after, None, || {
+        Ok(read_optional(path)?.as_deref() == before)
+    })
 }
 
 /// Returns `true` for a Codex hook that InBand v1 wrote: it runs `scripts/codex-hook.ts` of the v1
@@ -1101,33 +1342,19 @@ pub(crate) fn has_v1_hook(text: &str) -> bool {
         })
 }
 
-/// Writes the Codex hooks and skills, and adds the shim as a stdio MCP server.
+/// Writes the Codex hooks and skills, and adds the shim as a stdio MCP server. Returns `true` when
+/// the hooks changed: Codex then asks the user to accept them.
 ///
-/// v1 used an HTTP server with the token in the environment. The shim reads the token file itself,
-/// so Codex needs no token in its environment.
-fn install_codex(
-    dirs: &ClientDirs,
-    data: &Path,
-    binaries: &[PathBuf],
-    runner: &dyn Runner,
-    report: &mut Report,
-) -> Result<(), InstallError> {
-    let (dir, binary) = (&dirs.codex, &dirs.binary);
+/// The command line, the desktop application and the extensions of Codex read the same
+/// `config.toml`, so the installer writes it itself and needs no program of Codex.
+pub(crate) fn install_codex(setup: &Setup<'_>, report: &mut Report) -> Result<bool, InstallError> {
+    let (dir, binary, data) = (&setup.dirs.codex, &setup.dirs.binary, setup.data);
     let hooks_path = dir.join("hooks.json");
     let (before, mut hooks) = read_json(&hooks_path)?;
-    let command = hook_command(binary, "codex");
-    let hook = |message: &str| json!({ "type": "command", "command": command, "statusMessage": message, "timeout": 5 });
-    let events = [
-        ("SessionStart", hook("Registering the inband mailbox")),
-        (
-            "UserPromptSubmit",
-            hook("Checking for an inband team command"),
-        ),
-        ("Stop", hook("Checking the inband mailbox")),
-    ];
-    let is_ours = |command: &str| is_our_hook(command, "codex", binaries);
+    let events = codex_events(binary);
+    let is_ours = |command: &str| is_our_hook(command, "codex", setup.binaries);
     let removed = set_hooks(&mut hooks, &events, |hook| {
-        hook["command"].as_str().is_some_and(is_ours) || is_v1_codex_hook(hook)
+        hook_text(hook).as_deref().is_some_and(is_ours) || is_v1_codex_hook(hook)
     });
     let changed = write_hooks(data, &hooks_path, before.as_deref(), &hooks, is_ours)?;
     report.say(format!(
@@ -1136,42 +1363,74 @@ fn install_codex(
     ));
     if changed {
         say_backup(data, &hooks_path, report)?;
-        report
-            .todo
-            .push("Codex asks you to trust the new hooks on its next start".to_owned());
+        report.todo.push(
+            "Codex asks you to review the hooks of InBand when it opens: accept them".to_owned(),
+        );
     }
     set_v1_command_aside(&dir.join("prompts/lead.md"), report)?;
     set_codex_skills_aside(dir, report)?;
 
-    let shim = binary.display().to_string();
-    let add = [
-        "mcp",
-        "add",
-        "inband",
-        "--",
-        shim.as_str(),
-        "shim",
-        "--codex",
-    ];
-    if let Some(codex) = runner.find("codex") {
-        let config = dir.join("config.toml");
-        let pristine = record_codex_config(data, &config)?;
-        runner.run(&codex, &["mcp", "remove", "inband"]);
-        let (ok, output) = runner.run(&codex, &add);
-        if ok {
-            report.say("MCP server inband added: the shim");
-            approve_codex_tools(&config, report)?;
-            if pristine && config.exists() {
-                record::installed(data, &config)?;
+    let config = dir.join("config.toml");
+    let text = read_optional(&config)?;
+    let pristine = match codex_config::with_server(text.as_deref().unwrap_or_default(), binary) {
+        Ok(updated) => {
+            let pristine = record_codex_config(data, &config)?;
+            if text.as_deref() != Some(updated.as_str()) {
+                record::create_dir(data, dir)?;
+                write_file(&config, &updated, None)?;
             }
-        } else {
-            report.say(format!("codex mcp add failed: {}", output.trim()));
-            report.todo.push(format!("Run: codex {}", add.join(" ")));
+            report.say("MCP server inband added: the shim, without approval prompts");
+            pristine
         }
-    } else {
-        report.todo.push(format!("Run: codex {}", add.join(" ")));
+        // The program would write our server anew, and lose what the user set in it.
+        Err(CodexConfigError::Form)
+            if setup.runner.find("codex").is_some()
+                && !codex_config::has_our_server(text.as_deref().unwrap_or_default()) =>
+        {
+            let pristine = record_codex_config(data, &config)?;
+            add_codex_server_with_program(setup, &config, report)?;
+            pristine
+        }
+        Err(error) => return Err(codex_error(&config, &error)),
+    };
+    if pristine && config.exists() {
+        record::installed(data, &config)?;
+    }
+    Ok(changed)
+}
+
+/// Adds the server with `codex mcp add`: it can change a file that this installer cannot.
+fn add_codex_server_with_program(
+    setup: &Setup<'_>,
+    config: &Path,
+    report: &mut Report,
+) -> Result<(), InstallError> {
+    let Some(codex) = setup.runner.find("codex") else {
+        return Err(codex_error(config, &CodexConfigError::Form));
+    };
+    let shim = setup.dirs.binary.display().to_string();
+    setup.runner.run(&codex, &["mcp", "remove", "inband"]);
+    let add = ["mcp", "add", "inband", "--", &shim, "shim", "--codex"];
+    let (ok, output) = setup.runner.run(&codex, &add);
+    if !ok {
+        return Err(InstallError::Invalid(format!(
+            "codex mcp add failed: {}",
+            output.trim()
+        )));
+    }
+    report.say("MCP server inband added: the shim");
+    // The file of Codex, now with the approval setting.
+    let text = read_optional(config)?.unwrap_or_default();
+    let updated = codex_config::with_server(&text, &setup.dirs.binary)
+        .map_err(|error| codex_error(config, &error))?;
+    if updated != text {
+        write_file(config, &updated, None)?;
     }
     Ok(())
+}
+
+pub(crate) fn codex_error(path: &Path, error: &CodexConfigError) -> InstallError {
+    InstallError::Invalid(format!("{} {error}", path.display()))
 }
 
 /// Records the Codex configuration before `codex mcp add` changes it: Codex writes the file again
@@ -1186,50 +1445,11 @@ fn record_codex_config(data: &Path, path: &Path) -> Result<bool, InstallError> {
         return Ok(true);
     }
     record::forget_installed(data, path)?;
-    let ours = text.lines().any(is_codex_table) && text.contains("shim");
-    if ours {
+    if codex_config::has_our_server(&text) {
         return Ok(false);
     }
     record::write_backup(data, path, &text)?;
     Ok(true)
-}
-
-/// The header of the table of InBand in the Codex configuration.
-pub(crate) fn is_codex_table(line: &str) -> bool {
-    let line = line.trim();
-    line == CODEX_TABLE || line == "[mcp_servers.\"inband\"]"
-}
-
-/// Lets Codex call the InBand tools without a confirmation prompt.
-///
-/// A wake can start a Codex session in the background, where nobody can confirm a call: the session
-/// would never read its mail. The daemon checks the session of each call, whatever the approval.
-fn approve_codex_tools(path: &Path, report: &mut Report) -> Result<(), InstallError> {
-    let Some(text) = read_optional(path)? else {
-        return Ok(());
-    };
-    let mut lines: Vec<&str> = text.lines().collect();
-    let Some(start) = lines.iter().position(|line| line.trim() == CODEX_TABLE) else {
-        return Ok(());
-    };
-    let end = lines[start + 1..]
-        .iter()
-        .position(|line| line.trim_start().starts_with('['))
-        .map_or(lines.len(), |offset| start + 1 + offset);
-    if lines[start + 1..end]
-        .iter()
-        .any(|line| line.trim_start().starts_with("default_tools_approval_mode"))
-    {
-        return Ok(());
-    }
-    lines.insert(start + 1, CODEX_APPROVE);
-    let mut updated = lines.join("\n");
-    if text.ends_with('\n') {
-        updated.push('\n');
-    }
-    write_file(path, &keep_line_ends(Some(&text), updated), None)?;
-    report.say("the InBand tools run without approval prompts");
-    Ok(())
 }
 
 /// Writes the `OpenCode` plugin, with the path of the binary in it, and the commands. Then removes
@@ -1237,13 +1457,12 @@ fn approve_codex_tools(path: &Path, report: &mut Report) -> Result<(), InstallEr
 ///
 /// `opencode mcp add` writes `opencode.jsonc`. A rewrite would lose the comments of such a file, so
 /// the user removes the entry there.
-fn install_opencode(
-    dirs: &ClientDirs,
-    data: &Path,
+pub(crate) fn install_opencode(
+    setup: &Setup<'_>,
     report: &mut Report,
-) -> Result<(), InstallError> {
-    let dir = &dirs.opencode();
-    write_managed(dirs, dir, report)?;
+) -> Result<bool, InstallError> {
+    let (dir, data) = (&setup.dirs.opencode(), setup.data);
+    let mut changed = write_managed(setup, dir, report)?;
     set_v1_command_aside(&dir.join("commands/lead.md"), report)?;
 
     for name in ["opencode.json", "opencode.jsonc"] {
@@ -1267,6 +1486,7 @@ fn install_opencode(
             .and_then(|servers| servers.shift_remove("inband"))
             .is_some();
         if removed {
+            changed = true;
             write_json(data, &path, Some(&text), &config)?;
             let copy = record::backup_path(data, &path)?;
             report.say(format!(
@@ -1276,11 +1496,13 @@ fn install_opencode(
             ));
         }
     }
-    report.todo.push(
-        "OpenCode wakes need its server on the port of wake.opencode.baseUrl (default: opencode --port 14096)"
-            .to_owned(),
-    );
-    Ok(())
+    if setup.runner.find("opencode").is_some() && !setup.is_opencode_2() {
+        report.todo.push(
+            "OpenCode 1 wakes need its server on the port of wake.opencode.baseUrl (default: opencode --port 14096). OpenCode 2 needs nothing"
+                .to_owned(),
+        );
+    }
+    Ok(changed)
 }
 
 /// Sets the `$lead`, `$join` and `$solo` skills of an earlier version aside: Codex reads a `SKILL.md`

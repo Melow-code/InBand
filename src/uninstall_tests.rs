@@ -224,7 +224,9 @@ fn each_system_undoes_its_service() {
             home.data().join("tokens.env").exists(),
             "no purge, the data stays"
         );
-        assert!(report.lines.join("\n").contains("--purge"));
+        let lines = report.lines.join("\n");
+        // The command is gone: the user cannot run it again.
+        assert!(!lines.contains("--purge") && lines.contains("Delete this directory"));
         assert!(!home.data().join(STATE_FILE).exists(), "nothing to undo");
         ok(&home.uninstall(true, &runner));
         assert!(!home.data().exists());
@@ -580,26 +582,27 @@ fn hooks_of_other_programs_are_not_ours() {
 }
 
 #[test]
-fn a_server_in_an_inline_table_goes_through_codex() {
+fn a_server_in_an_inline_table_goes() {
     let home = Home::new("inline", Manager::Systemd);
     home.write(
         ".codex/config.toml",
         "[mcp_servers]\ninband = { command = \"/b/inband\", args = [\"shim\", \"--codex\"] }\n",
     );
-    let with = runner();
-    ok(&home.uninstall(false, &with));
-    assert!(
-        with.calls()
-            .contains(&"/usr/bin/codex mcp remove inband".to_owned())
-    );
-    let report = home.uninstall(false, &FakeRunner::new(&[]));
-    assert_eq!(report.failures.len(), 1);
-    // The server of another product is not ours.
-    home.write(
-        ".codex/config.toml",
-        "[mcp_servers.inband-app]\ncommand = \"/b/inband-app\"\nargs = [\"shim\"]\n",
-    );
     ok(&home.uninstall(false, &FakeRunner::new(&[])));
+    assert_eq!(home.read(".codex/config.toml"), "[mcp_servers]\n");
+    // The server of another product is not ours.
+    let other = "[mcp_servers.inband-app]\ncommand = \"/b/inband-app\"\nargs = [\"shim\"]\n";
+    home.write(".codex/config.toml", other);
+    ok(&home.uninstall(false, &FakeRunner::new(&[])));
+    assert_eq!(home.read(".codex/config.toml"), other);
+    // What is not TOML stays, and the uninstall says so.
+    home.write(".codex/config.toml", "[mcp_servers.inband]\ncommand =\n");
+    let report = home.uninstall(false, &FakeRunner::new(&[]));
+    assert!(report.failures[0].contains("not valid TOML"));
+    assert_eq!(
+        home.read(".codex/config.toml"),
+        "[mcp_servers.inband]\ncommand =\n"
+    );
 }
 
 #[test]
@@ -700,4 +703,164 @@ fn the_copy_of_a_v1_opencode_config_stays_and_the_record_goes() {
     ok(&report);
     assert_eq!(home.read(".config/opencode/opencode.json.bak"), v1);
     assert!(!home.data().join(STATE_FILE).exists(), "nothing to undo");
+}
+
+/// A command of InBand that the user changed, and the directories of the user, stay.
+#[test]
+fn what_was_there_before_the_install_stays() {
+    let home = Home::new("before", Manager::Systemd);
+    home.write("inband-build", "binary");
+    let current = managed(&home, ".claude/commands/lead.md");
+    let changed = format!("{}\nAnd be kind.\n", current.text);
+    home.write(".claude/commands/lead.md", &changed);
+    std::fs::create_dir_all(home.path(".config/opencode/plugin")).unwrap();
+    let before = home.files();
+    for _ in 0..2 {
+        home.install();
+        home.install();
+        assert_eq!(home.read(".claude/commands/lead.md"), current.text);
+        ok(&home.uninstall(false, &runner()));
+        assert_eq!(home.read(".claude/commands/lead.md"), changed);
+        for gone in [
+            ".claude/commands/solo.md",
+            ".config/opencode/command",
+            ".config/opencode/plugins",
+        ] {
+            assert!(!home.path(gone).exists(), "{gone}");
+        }
+        assert!(
+            home.path(".config/opencode/plugin").is_dir(),
+            "not made by InBand"
+        );
+    }
+    ok(&home.uninstall(true, &runner()));
+    assert_eq!(home.files(), before);
+}
+
+fn managed(home: &Home, path: &str) -> crate::assets::ManagedFile {
+    ClientDirs::new(&home.dir, &home.env())
+        .managed_files()
+        .into_iter()
+        .find(|file| file.path == home.path(path))
+        .unwrap()
+}
+
+/// The files of an earlier release go, with the record of that install, without one (2.0.0, 2.1.0),
+/// and after the data directory was lost, with and without a new install.
+#[test]
+fn the_files_of_every_release_go() {
+    for lost in [false, true] {
+        for again in [false, true] {
+            let home = Home::new("releases", Manager::Systemd);
+            home.write("inband-build", "binary");
+            let before = home.files();
+            home.install();
+            for name in ["lead", "join", "solo"] {
+                let path = format!(".config/opencode/command/{name}.md");
+                let old = home.read(&path).replace(&format!(" ({name})"), "");
+                home.write(&path, &old);
+            }
+            let mut state = read_state(&home.data()).unwrap();
+            for name in ["version", "dirs", "files"] {
+                state.as_object_mut().unwrap().shift_remove(name);
+            }
+            write_state(&home.data(), &state).unwrap();
+            if lost {
+                std::fs::remove_dir_all(home.data()).unwrap();
+            }
+            if again {
+                home.install();
+            }
+            home.uninstall(true, &runner());
+            let left: Vec<_> = home
+                .files()
+                .into_iter()
+                .filter(|file| !before.contains(file))
+                .filter(|(path, _)| {
+                    let path = path.display().to_string().replace('\\', "/");
+                    path.contains("/commands/") || path.contains("/opencode/")
+                })
+                .collect();
+            assert_eq!(left, [], "lost {lost}, again {again}");
+        }
+    }
+}
+
+/// A plugin that the user changed stays as a copy: it names a binary that goes.
+#[test]
+fn a_changed_plugin_does_not_run_without_its_binary() {
+    for installed in [false, true] {
+        let home = Home::new("changed-plugin", Manager::Systemd);
+        home.write("inband-build", "binary");
+        let plugin = ".config/opencode/plugin/inband.js";
+        let changed = format!("{}\n// mine\n", managed(&home, plugin).text);
+        home.write(plugin, &changed);
+        if installed {
+            home.install();
+        }
+        ok(&home.uninstall(false, &runner()));
+        assert!(!home.path(plugin).exists());
+        assert_eq!(home.read(&format!("{plugin}.bak")), changed);
+    }
+}
+
+#[test]
+fn the_file_of_claude_code_comes_back_byte_for_byte() {
+    for text in [
+        "{\"n\":1.50 ,  \"mcpServers\" : {\"x\":{ }},\r\n \"u\":\"\\u00e9\"}",
+        "{\n  \"numStartups\": 3\n}\n",
+        "{\"mcpServers\":{}}",
+        "{}",
+    ] {
+        let home = Home::new("claude-bytes", Manager::Systemd);
+        home.write("inband-build", "binary");
+        home.write(".claude.json", text);
+        home.install();
+        home.install();
+        assert!(home.read(".claude.json").contains("shim"));
+        ok(&home.uninstall(false, &FakeRunner::new(&[])));
+        assert_eq!(home.read(".claude.json"), text);
+        assert!(!home.path(".claude.json.bak").exists());
+    }
+}
+
+/// A command or a plugin that the user changes after the install is never lost: not by the uninstall,
+/// not by a second install, not by two changes with an install after each.
+#[test]
+fn a_change_of_the_user_is_never_lost() {
+    for path in [
+        ".claude/commands/lead.md",
+        ".config/opencode/command/join.md",
+        ".config/opencode/plugin/inband.js",
+        ".config/opencode/plugins/inband/index.js",
+    ] {
+        for installs in 0..3 {
+            let home = Home::new("user-change", Manager::Systemd);
+            home.write("inband-build", "binary");
+            home.install();
+            let ours = home.read(path);
+            let mut mine = vec![format!("{ours}\n// change 0\n")];
+            home.write(path, &mine[0]);
+            for number in 1..=installs {
+                home.install();
+                assert_eq!(home.read(path), ours);
+                mine.push(format!("{ours}\n// change {number}\n"));
+                home.write(path, &mine[number]);
+            }
+            ok(&home.uninstall(false, &runner()));
+            let texts: Vec<String> = home.files().into_iter().map(|(_, text)| text).collect();
+            for text in &mine {
+                assert!(
+                    texts.contains(text),
+                    "{path}, {installs} install(s): {text}"
+                );
+            }
+            let active = home.path(path).exists();
+            // A plugin would name a binary that is gone. A command stays the last change.
+            assert_eq!(active, !path.contains("plugin"), "{path}");
+            if active {
+                assert_eq!(home.read(path), mine[installs]);
+            }
+        }
+    }
 }

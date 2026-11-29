@@ -1,0 +1,46 @@
+[package]
+name = "inband-setup"
+version = "2.2.0"
+edition = "2024"
+description = "The window of the Windows setup of InBand"
+license = "MIT"
+publish = false
+
+# Its own workspace and lock file: the window adds nothing to the `inband` program.
+[workspace]
+
+[lints.rust]
+# Not "forbid": the code that Slint writes allows it, and src/windows.rs.
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+[features]
+# The states of the window without an install, for the screenshots.
+preview = []
+
+[dependencies]
+inband = { path = ".." }
+rand = "0.10.3"
+serde_json = { version = "1.0.151", features = ["preserve_order"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "software-renderer-path", "unstable-winit-030"] }
+
+sys-locale = "0.3.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse"] }
+
+[dev-dependencies]
+skrifa = "0.44.0"
+
+[build-dependencies]
+winresource = "0.1.23"
+slint-build = "=1.19.1"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+opt-level = "s"
+panic = "abort"

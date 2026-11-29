@@ -37,15 +37,24 @@
 | `--no-service` | Skips the service                                                 |
 | `--binary P`   | Uses the binary at `P` and does not copy it (package managers)    |
 | `--client`     | Machine without a daemon, see [Client machines](#client-machines) |
+| `--json`       | Prints one JSON event on each line: the real state of each agent, then the result |
+| `--events P`   | Writes the same events to the file `P`                             |
+
+`inband agents` prints the agents of this machine as JSON. The state of an agent
+comes from its files after the install: `ready`, `confirm` (Codex asks the user
+to accept the hooks), `off` (you turned InBand off in Codex with
+`enabled = false`: it stays off), `failed` or `absent`. A daemon that does not answer, or that
+nothing starts, is a failed install: `"ok": false` and a non-zero exit code. With
+`--no-service`, the daemon is not part of the install.
 
 A client counts as found when its configuration directory or its binary
 exists. Per client, the installer writes:
 
 | Client      | Hooks                                                      | Tools                                  | Team commands                          |
 | ----------- | ---------------------------------------------------------- | -------------------------------------- | -------------------------------------- |
-| Claude Code | SessionStart, UserPromptSubmit, PostToolUse, SessionEnd in `settings.json` | `claude mcp add --scope user inband -- inband shim` | `~/.claude/commands/{lead,join,solo}.md` |
-| Codex       | SessionStart, UserPromptSubmit, Stop in `hooks.json`       | `codex mcp add inband -- inband shim --codex`, without approval prompts | none: the hook reads `$lead x` itself  |
-| OpenCode    | none: the plugin                                           | `~/.config/opencode/plugin/inband.js`  | `~/.config/opencode/command/{lead,join,solo}.md` |
+| Claude Code | SessionStart, UserPromptSubmit, PostToolUse, Stop, SessionEnd in `settings.json` | `claude mcp add --scope user inband -- inband shim` | `~/.claude/commands/{lead,join,solo}.md` |
+| Codex       | SessionStart, UserPromptSubmit, Stop in `hooks.json`       | `[mcp_servers.inband]` in `config.toml`, without approval prompts | none: the hook reads `$lead x` itself  |
+| OpenCode    | none: the plugin                                           | `~/.config/opencode/plugin/inband.js` (OpenCode 1) and `plugins/inband/` (OpenCode 2) | `~/.config/opencode/command/{lead,join,solo}.md` |
 
 What it keeps:
 
@@ -55,7 +64,31 @@ What it keeps:
   result with the loader of the daemon. It does not write an invalid config.
 - Your hooks, MCP servers and commands: it replaces only the entries of
   InBand, v1 included, and leaves a file that is not its own.
-- Every JSON file it changes gets a `.bak` copy first.
+- Every JSON file and the Codex `config.toml` get a `.bak` copy before InBand
+  changes them. For `~/.claude.json`, `claude mcp add` does the change when it can.
+- `config.toml`: a TOML parser checks the file before and after. A file that is not
+  valid TOML is not changed, and the agent is `failed`.
+- `inband uninstall` gives back what was there before, and removes only the
+  directories that the install made. It knows the commands and the plugins of each
+  release by their contents, also without a record of the install.
+- A command or a plugin of InBand that you changed is never lost. The install and the
+  update copy it to a `.bak` file, then write the one of InBand again. The uninstall
+  leaves a changed command in place, and renames a changed plugin to a `.bak` file,
+  because it names the binary that goes.
+- The Claude Code hooks have the form that the installed version runs. A version
+  before 2.1.290 gets no waiting hook. On Windows, a path with a space needs 2.1.139
+  or Git Bash, else the agent is `failed`.
+
+The Windows setup works in a new directory with a random name, and starts its
+installer while no other program can change it. Started "as administrator", it does
+nothing: the window says to start it with a double click, and with a silent switch
+the exit code is 11. The window of an installed InBand refuses it in the same way. An
+account that always has these rights (UAC off, the built-in administrator) has no
+other way, so `InBand-Setup.exe` works there. An administrator over SSH, or a task
+with the highest privileges, can get 11: use an account without these rights. winget
+refuses every elevated shell, also on these accounts. The silent uninstall
+(`unins000.exe /VERYSILENT`) does not refuse. Exit code 10: the files are
+installed, but an agent or the daemon failed.
 
 ## Mailboxes
 
@@ -117,20 +150,39 @@ OpenCode names the tools of the plugin `inband_send_message` and so on.
 
 | Client      | Method                                                              |
 | ----------- | ------------------------------------------------------------------- |
-| Claude Code | The shim pushes each new message into the session as a channel event |
+| Claude Code | The `Stop` hook waits for mail in the background, and wakes the idle session |
+| Claude Code with the channel | The shim pushes each new message into the session as a channel event |
 | Codex       | `codex queue --thread <session>`. The Codex CLI must support `queue` |
-| OpenCode    | `POST /session/<session>/prompt_async` to the session of the mailbox |
+| OpenCode 2  | The plugin waits for mail and wakes the session in its own process   |
+| OpenCode 1  | `POST /session/<session>/prompt_async` to the session of the mailbox |
 
-Claude Code loads the channel only when it starts with
-`--dangerously-load-development-channels server:inband`. The shim reads the
+Claude Code needs no flag: its `Stop` hook is `async` with `asyncRewake`, the
+official way to wake an idle session. The hook waits on the daemon and ends
+with code 2 when the session has new mail. Its text has only the number of
+messages and the mailbox; the session reads its mail with `get_messages`.
+
+- Only mail wakes a session, so only the lead and the workers of its team can.
+  A session in no team waits for nothing.
+- At most one wake in 30 s and 20 in an hour for a mailbox. Mail that stays
+  unread wakes nobody again, also after a restart of the daemon. Mail that the
+  session reads within 3 s, or waits for with `wait_for_messages`, wakes nobody.
+  A wake that did not arrive comes again.
+- A wake is one turn of the model, with the cost of one turn.
+- The wait ends with the session: after `/clear`, `/solo`, the end or a crash
+  of Claude Code. A resumed session waits again after its first turn.
+- `claude -p` does not wait.
+
+With `--dangerously-load-development-channels server:inband`, the mail arrives
+as channel events, with its text. The hook then wakes the session only for mail that
+it did not read within 60 s, for example when the channel is not available. The shim reads the
 session registry of its Claude Code process, so it follows the session after
 `/clear`. If it cannot verify the session, it pauses until it can. The channel
 event shows `from`, `from_role`, `to`, `reply_via` and `sent_at`.
 
-Codex and OpenCode wakes obey `debounceSeconds` and `maxWakesPerHour`. The wake
-prompt carries no message content. A failed wake leaves the mail unread.
-OpenCode must listen on the port of `wake.opencode.baseUrl`, for example with
-`opencode --port 14096`.
+Codex and OpenCode 1 wakes obey `debounceSeconds` and `maxWakesPerHour`. No wake
+carries message content. A failed wake leaves the mail unread. OpenCode 1 must
+listen on the port of `wake.opencode.baseUrl`, for example with
+`opencode --port 14096`. OpenCode 2 needs no port.
 
 ## Client machines
 
@@ -205,6 +257,8 @@ the session of every call, whatever the approval.
 | `POST /mcp`         | MCP Streamable HTTP, without MCP sessions                |
 | `GET /health`       | Liveness; the full status for the admin token            |
 | `GET /subscribe`    | Long poll of the shim, 300 s maximum                     |
+| `GET /wake`         | Long poll of a session that waits for its wake, without any message content |
+| `POST /wake`        | The session woke for its mail up to a message                |
 | `POST /presence`    | Online and offline state from the Claude Code hooks      |
 | `GET /claude/hook`  | Claude Code SessionStart (binds the mailbox) and PostToolUse |
 | `POST /codex/hook`  | Codex SessionStart and Stop                              |

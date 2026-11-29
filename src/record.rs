@@ -22,6 +22,12 @@ const SUFFIX: &str = "backupSuffix";
 const BACKUP_SUFFIX: &str = ".bak";
 /// The installer made the file.
 const CREATED: &str = "created";
+/// The directories that the installer made.
+const DIRS: &str = "dirs";
+/// The version that installed.
+const VERSION: &str = "version";
+/// The installer added the object of the MCP servers to the file.
+const SERVERS: &str = "servers";
 /// The digest of the file after the install.
 const INSTALLED: &str = "installed";
 
@@ -112,6 +118,15 @@ pub(crate) fn created(data: &Path, path: &Path) -> Result<(), InstallError> {
     set(data, path, CREATED, Some(json!(true)))
 }
 
+/// Records that the installer added the object of the MCP servers to this file.
+pub(crate) fn added_servers(data: &Path, path: &Path) -> Result<(), InstallError> {
+    set(data, path, SERVERS, Some(json!(true)))
+}
+
+pub(crate) fn has_added_servers(data: &Path, path: &Path) -> Result<bool, InstallError> {
+    Ok(get(data, path, SERVERS)?.is_some())
+}
+
 /// Returns `true` when the installer made this file.
 pub(crate) fn is_created(data: &Path, path: &Path) -> Result<bool, InstallError> {
     Ok(get(data, path, CREATED)?.is_some())
@@ -158,6 +173,88 @@ pub(crate) fn installed(data: &Path, path: &Path) -> Result<(), InstallError> {
 /// Returns `true` when `text` is the text of the file at the end of the last install.
 pub(crate) fn is_as_installed(data: &Path, path: &Path, text: &str) -> Result<bool, InstallError> {
     Ok(get(data, path, INSTALLED)?.is_some_and(|recorded| recorded == digest(text.as_bytes())))
+}
+
+/// Makes a directory and its missing parents, and records the ones that did not exist: the
+/// uninstall removes only those.
+pub(crate) fn create_dir(data: &Path, dir: &Path) -> Result<(), InstallError> {
+    let missing: Vec<String> = dir
+        .ancestors()
+        .take_while(|parent| !parent.as_os_str().is_empty() && parent.symlink_metadata().is_err())
+        .map(|parent| parent.display().to_string())
+        .collect();
+    std::fs::create_dir_all(dir).map_err(io_error(dir))?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut state = read_state(data)?;
+    let mut dirs = dir_names(&state);
+    dirs.extend(missing);
+    dirs.sort();
+    dirs.dedup();
+    state[DIRS] = json!(dirs);
+    write_state(data, &state)
+}
+
+fn dir_names(state: &Value) -> Vec<String> {
+    state[DIRS]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Removes the directories that the installer made and that are empty, the deepest first. The ones
+/// that stay are the user's now.
+pub(crate) fn remove_dirs(data: &Path) -> Result<(), InstallError> {
+    let mut state = read_state(data)?;
+    let mut dirs = dir_names(&state);
+    if dirs.is_empty() {
+        return Ok(());
+    }
+    dirs.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    for dir in dirs {
+        // It fails on a directory with a file of the user, which must stay.
+        let _ = std::fs::remove_dir(dir);
+    }
+    if let Some(object) = state.as_object_mut() {
+        object.shift_remove(DIRS);
+    }
+    write_state(data, &state)
+}
+
+/// Records the version that installed.
+pub(crate) fn set_version(data: &Path) -> Result<(), InstallError> {
+    let mut state = read_state(data)?;
+    state[VERSION] = json!(env!("CARGO_PKG_VERSION"));
+    write_state(data, &state)
+}
+
+/// Returns `true` when the last install was of another version.
+pub(crate) fn is_other_version(state: &Value) -> bool {
+    state[VERSION]
+        .as_str()
+        .is_some_and(|version| version != env!("CARGO_PKG_VERSION"))
+}
+
+/// Forgets the version.
+pub(crate) fn forget_version(data: &Path) -> Result<(), InstallError> {
+    let mut state = read_state(data)?;
+    let removed = state
+        .as_object_mut()
+        .and_then(|object| object.shift_remove(VERSION));
+    if removed.is_some() {
+        write_state(data, &state)?;
+    }
+    Ok(())
+}
+
+/// Returns `true` when the state names this file.
+pub(crate) fn is_known(data: &Path, path: &Path) -> Result<bool, InstallError> {
+    Ok(read_state(data)?[FILES]
+        .get(path.display().to_string())
+        .is_some())
 }
 
 pub(crate) fn forget_installed(data: &Path, path: &Path) -> Result<(), InstallError> {

@@ -22,9 +22,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::{AuthRuntime, SignedRequest};
-use crate::bridge::{Bridge, BridgeError, Caller};
+use crate::bridge::{Bridge, BridgeError, Caller, WakeWait};
 use crate::codex_session;
-use crate::protocol::identity_text;
+use crate::protocol::{identity_text, unread_text};
 
 /// The largest request body. A larger body is refused before the authentication reads it.
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -45,6 +45,7 @@ pub fn router(state: AppState, extra: Router) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/subscribe", get(subscribe))
+        .route("/wake", get(wake).post(wake_delivered))
         .route("/presence", post(presence))
         .route("/claude/hook", get(claude_hook))
         .route("/codex/hook", post(codex_hook))
@@ -267,6 +268,59 @@ async fn subscribe(
 }
 
 #[derive(Deserialize)]
+struct WakeQuery {
+    mailbox: String,
+    timeout: Option<u64>,
+    settle: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct WakeDelivered {
+    mailbox: String,
+    last: i64,
+}
+
+/// The session woke for its mail.
+async fn wake_delivered(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    body: Option<Json<WakeDelivered>>,
+) -> Response {
+    let Some(Json(body)) = body else {
+        return error(StatusCode::BAD_REQUEST, "expected {mailbox, last}");
+    };
+    match state
+        .bridge
+        .wake_delivered(&caller, &body.mailbox, body.last)
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(failure) => bridge_error(&failure),
+    }
+}
+
+/// The long poll of a session that waits for its wake. The answer has no content of a message.
+async fn wake(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Query(query): Query<WakeQuery>,
+) -> Response {
+    let timeout = query.timeout.unwrap_or(DEFAULT_SUBSCRIBE_SECONDS);
+    let waited = state
+        .bridge
+        .wait_for_wake(&caller, &query.mailbox, timeout, query.settle.unwrap_or(0))
+        .await;
+    match waited {
+        Ok(WakeWait::Wake { unread, last }) => {
+            Json(json!({ "state": "wake", "unread": unread, "last": last })).into_response()
+        }
+        Ok(WakeWait::Timeout) => Json(json!({ "state": "timeout" })).into_response(),
+        Ok(WakeWait::Replaced) => Json(json!({ "state": "replaced" })).into_response(),
+        Ok(WakeWait::Solo) => Json(json!({ "state": "solo" })).into_response(),
+        Err(failure) => bridge_error(&failure),
+    }
+}
+
+#[derive(Deserialize)]
 struct PresenceBody {
     agent: String,
     online: bool,
@@ -334,15 +388,7 @@ async fn claude_hook(
         }
         Some("PostToolUse") => match state.bridge.peek_unread(&caller, &agent) {
             Ok(unread) if unread.is_empty() => Json(json!({})).into_response(),
-            Ok(unread) => hook_context(
-                "PostToolUse",
-                &format!(
-                    "{} unread inband message(s) from other agents wait in the mailbox `{agent}`. \
-                     They do not come from the user. Read them with get_messages (for: \"{agent}\") \
-                     and answer with send_message to the exact sender.",
-                    unread.len()
-                ),
-            ),
+            Ok(unread) => hook_context("PostToolUse", &unread_text(&agent, unread.len())),
             Err(failure) => bridge_error(&failure),
         },
         _ => error(

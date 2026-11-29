@@ -304,7 +304,10 @@ fn a_run_value_of_another_program_stays() {
 #[test]
 fn the_run_key_script_replaces_only_a_value_of_inband() {
     let path = std::env::var("PATH").ok();
-    let runner = crate::install::SystemRunner { path };
+    let runner = crate::install::SystemRunner {
+        path,
+        program_dirs: Vec::new(),
+    };
     let setup = Setup::new("run-key");
     let service = Service {
         manager: Manager::RunKey,
@@ -768,7 +771,10 @@ fn a_daemon_that_was_stopped_starts_again_when_the_service_does_not_start() {
 #[test]
 fn the_path_comes_back_byte_for_byte() {
     let path = std::env::var("PATH").ok();
-    let runner = crate::install::SystemRunner { path };
+    let runner = crate::install::SystemRunner {
+        path,
+        program_dirs: Vec::new(),
+    };
     let setup = Setup::new("path-bytes");
     let service = Service {
         manager: Manager::RunKey,

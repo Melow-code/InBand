@@ -390,6 +390,7 @@ impl Service<'_> {
 
     /// Tells the user to start the daemon, without a service manager.
     fn say_start(&self, report: &mut Report) {
+        report.no_manager = true;
         if !self.say_not_restarted(report) {
             report.todo.push(format!(
                 "Start the daemon yourself: {} daemon",

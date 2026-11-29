@@ -1,11 +1,14 @@
 //! The `inband` command: the daemon, the hooks, the shims, the side of the `OpenCode` plugin, and
 //! the installer.
 
-use std::io::Read;
+use std::io::{Read, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Parser, Subcommand, ValueEnum};
+use inband::agents::{AgentReport, EventSink};
 use inband::assets::ClientDirs;
 use inband::client::Client;
 use inband::config::EnvMap;
@@ -14,6 +17,7 @@ use inband::install;
 use inband::opencode_cli;
 use inband::service::{self, Started};
 use inband::uninstall::UninstallOptions;
+use inband::waiter::{self, ClaudeProcess};
 use serde_json::Value;
 
 /// The largest hook input. A hook JSON is small: a larger input is not one.
@@ -83,7 +87,21 @@ enum Command {
                     no copy, no PATH change. A Homebrew binary is found without it"
         )]
         binary: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Print one JSON event on each line: the state of each agent as it is done, \
+                    then the result"
+        )]
+        json: bool,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Also write the JSON events to this file"
+        )]
+        events: Option<PathBuf>,
     },
+    /// Print the agents that this machine has, as JSON.
+    Agents,
     /// Remove what install added: the service, the hooks, the MCP servers, the commands and the
     /// binary. Your own settings stay. Safe to run again.
     Uninstall {
@@ -103,6 +121,9 @@ enum Command {
 enum OpencodeAction {
     /// Print the identity and protocol of the session.
     Context,
+    /// Wait until the session must read its mail, and print the text for it. Prints nothing when the
+    /// session is in no team. Ends when stdin closes.
+    Wait,
     /// Run a team command: lead <team>, join <team> or solo.
     Team {
         command: String,
@@ -132,9 +153,14 @@ fn env() -> EnvMap {
 ///
 /// A hook never fails, because a broken InBand must never stop a session. Without output, a Claude
 /// Code hook prints nothing and a Codex hook prints `{}`.
-async fn hook(client: HookClient) -> Result<(), String> {
+///
+/// The `Stop` hook of Claude Code runs in the background and waits for mail, see [`claude_wait`].
+async fn hook(client: HookClient) -> Result<ExitCode, String> {
     let payload: Value = serde_json::from_str(&read_stdin()?)
         .map_err(|error| format!("the hook input is not JSON: {error}"))?;
+    if matches!(client, HookClient::Claude) && payload["hook_event_name"] == "Stop" {
+        return claude_wait(&payload).await;
+    }
     let (id, empty) = match client {
         HookClient::Claude => ("claude", ""),
         HookClient::Codex => ("codex", "{}"),
@@ -164,7 +190,55 @@ async fn hook(client: HookClient) -> Result<(), String> {
         None if !empty.is_empty() => println!("{empty}"),
         None => {}
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Waits for the mail of a Claude Code session. Claude Code wakes the session when a hook with
+/// `asyncRewake` ends with code 2, and gives it the text of stderr.
+async fn claude_wait(payload: &Value) -> Result<ExitCode, String> {
+    let env = env();
+    let session = payload["session_id"].as_str().unwrap_or_default();
+    let Some(process) = ClaudeProcess::find(&env, session) else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    let settle = if process.has_channel() {
+        waiter::CHANNEL_SETTLE_SECONDS
+    } else {
+        waiter::SETTLE_SECONDS
+    };
+    let directory = hooks::mailbox_directory(
+        env.get("CLAUDE_PROJECT_DIR").map(String::as_str),
+        payload["cwd"].as_str().unwrap_or_default(),
+    );
+    let mailbox = hooks::claude_mailbox(directory, session);
+    let daemon = Client::from_env("claude", env.clone()).map_err(|error| error.to_string())?;
+    Ok(
+        match waiter::wait(&daemon, &mailbox, session, settle, || process.is_alive()).await {
+            Some(text) => {
+                eprintln!("{text}");
+                ExitCode::from(2)
+            }
+            None => ExitCode::SUCCESS,
+        },
+    )
+}
+
+/// Waits for the mail of an `OpenCode` session. The plugin keeps stdin open: it closes when
+/// `OpenCode` ends.
+async fn opencode_wait(daemon: &Client, session: &str) -> Result<String, String> {
+    let mailbox = opencode_cli::mailbox(session)?;
+    let open = Arc::new(AtomicBool::new(true));
+    let watched = Arc::clone(&open);
+    // Not a task of the runtime: it would keep the process until stdin closes.
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        watched.store(false, Ordering::Relaxed);
+    });
+    let text = waiter::wait(daemon, &mailbox, session, waiter::SETTLE_SECONDS, || {
+        open.load(Ordering::Relaxed)
+    })
+    .await;
+    Ok(text.unwrap_or_default())
 }
 
 /// Runs one `inband opencode` action. A failed team command exits with code 1, so the plugin can
@@ -187,6 +261,7 @@ async fn opencode(session: Option<&str>, action: OpencodeAction) -> Result<ExitC
                 false,
             )
         }
+        OpencodeAction::Wait => (opencode_wait(&daemon, session).await?, false),
         OpencodeAction::Team { command, arguments } => {
             match opencode_cli::team(&daemon, session, &command, &arguments).await {
                 Ok(text) => (text, false),
@@ -209,8 +284,89 @@ async fn opencode(session: Option<&str>, action: OpencodeAction) -> Result<ExitC
     })
 }
 
+/// The options of `inband install`.
+struct InstallArgs {
+    client: bool,
+    no_service: bool,
+    binary: Option<PathBuf>,
+    json: bool,
+    events: Option<PathBuf>,
+}
+
+/// Returns what receives the events: stdout, the file, or both.
+fn event_sink(json: bool, events: Option<&PathBuf>) -> Result<Option<EventSink>, String> {
+    let file = events
+        .map(std::fs::File::create)
+        .transpose()
+        .map_err(|error| format!("cannot write the events: {error}"))?;
+    if !json && file.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(Box::new(move |event: &Value| {
+        if json {
+            println!("{event}");
+        }
+        if let Some(mut file) = file.as_ref() {
+            // The install matters more than its events.
+            let _ = writeln!(file, "{event}");
+        }
+    })))
+}
+
 /// Runs the installer, then prints what it did and what the user must still do.
-async fn install(client: bool, no_service: bool, binary: Option<PathBuf>) -> Result<(), String> {
+async fn install(args: InstallArgs) -> Result<(), String> {
+    let mut report = install::Report {
+        events: event_sink(args.json, args.events.as_ref())?,
+        ..install::Report::default()
+    };
+    let mut daemon = "skipped";
+    let error = run_install(&args, &mut report, &mut daemon).await.err();
+    if let Some(error) = &error {
+        report.failures.push(error.clone());
+    }
+    let agents: Vec<Value> = report.agents.iter().map(AgentReport::json).collect();
+    let result = serde_json::json!({
+        "event": "result",
+        "ok": report.failures.is_empty(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "daemon": daemon,
+        "agents": agents,
+        "failures": report.failures,
+    });
+    if let Some(sink) = &report.events {
+        sink(&result);
+    }
+    if !args.json {
+        for line in &report.lines {
+            println!("{line}");
+        }
+        if !report.todo.is_empty() {
+            println!("\n== Still to do");
+            for item in &report.todo {
+                println!("  - {item}");
+            }
+        }
+    }
+    match (error, report.failures.len()) {
+        (Some(error), _) => Err(error),
+        (None, 0) => {
+            if !args.json {
+                println!("\nRestart your agents so they load InBand.");
+            }
+            Ok(())
+        }
+        (None, count) => Err(format!(
+            "{count} step(s) failed: {}",
+            report.failures.join("; ")
+        )),
+    }
+}
+
+async fn run_install(
+    args: &InstallArgs,
+    report: &mut install::Report,
+    daemon: &mut &'static str,
+) -> Result<(), String> {
     let env = env();
     let home = env
         .get("HOME")
@@ -222,47 +378,58 @@ async fn install(client: bool, no_service: bool, binary: Option<PathBuf>) -> Res
     let options = install::InstallOptions {
         home: home.clone(),
         source_binary,
-        client_only: client,
-        service: !no_service,
+        client_only: args.client,
+        service: !args.no_service,
         env: env.clone(),
         manager: service::MANAGER,
-        binary,
+        binary: args.binary.clone(),
     };
-    let runner = install::SystemRunner {
-        path: env.get("PATH").cloned(),
-    };
-    let mut report = install::install(&options, &runner).map_err(|error| error.to_string())?;
-    for line in &report.lines {
-        println!("{line}");
+    let runner = install::SystemRunner::from_env(&env);
+    install::install_into(&options, &runner, report).map_err(|error| error.to_string())?;
+    if report.port.is_none() || args.no_service {
+        return Ok(());
     }
-    if report.port.is_some() && !no_service && !report.port_taken {
-        let data = install::data_dir(&home, &env);
-        let hint = service::health_hint(service::MANAGER, &report.binary, &data);
-        println!("\n== Health check");
-        match health(&hint).await {
-            Ok(line) => println!("  {line}"),
-            Err(line) => {
-                println!("  FAILED: {line}");
-                report.failures.push(line);
-            }
+    *daemon = "stopped";
+    if report.port_taken || report.no_manager {
+        // Another program holds the port, or nothing here starts the daemon: no answer to ask for.
+        let line = format!(
+            "the daemon does not run: start it with {} start",
+            report.binary.display()
+        );
+        report
+            .lines
+            .push(format!("\n== Health check\n  FAILED: {line}"));
+        report.failures.push(line);
+        return Ok(());
+    }
+    let data = install::data_dir(&home, &env);
+    let hint = service::health_hint(service::MANAGER, &report.binary, &data);
+    report.lines.push("\n== Health check".to_owned());
+    match health(&hint).await {
+        Ok(line) => {
+            *daemon = "running";
+            report.lines.push(format!("  {line}"));
+        }
+        Err(line) => {
+            report.lines.push(format!("  FAILED: {line}"));
+            report.failures.push(line);
         }
     }
-    if !report.todo.is_empty() {
-        println!("\n== Still to do");
-        for item in &report.todo {
-            println!("  - {item}");
-        }
-    }
-    match report.failures.len() {
-        0 => {}
-        count => {
-            return Err(format!(
-                "{count} step(s) failed: {}",
-                report.failures.join("; ")
-            ));
-        }
-    }
-    println!("\nRestart your agents so they load InBand.");
+    Ok(())
+}
+
+/// Prints the agents of this machine.
+fn agents() -> Result<(), String> {
+    let env = env();
+    let home = env
+        .get("HOME")
+        .filter(|home| !home.is_empty())
+        .ok_or("no home directory: set HOME")?;
+    let runner = install::SystemRunner::from_env(&env);
+    println!(
+        "{}",
+        inband::agents::found(std::path::Path::new(home), &env, &runner)
+    );
     Ok(())
 }
 
@@ -274,9 +441,7 @@ fn uninstall(purge: bool) -> Result<(), String> {
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
         .ok_or("no home directory: set HOME")?;
-    let runner = install::SystemRunner {
-        path: env.get("PATH").cloned(),
-    };
+    let runner = install::SystemRunner::from_env(&env);
     let options = UninstallOptions {
         home,
         env,
@@ -334,7 +499,7 @@ fn start(dir: Option<PathBuf>) -> Result<(), String> {
 async fn health(hint: &str) -> Result<String, String> {
     let daemon = match Client::from_env("admin", env()) {
         Ok(daemon) => daemon,
-        Err(error) => return Ok(format!("cannot check: {error}")),
+        Err(error) => return Err(format!("cannot check the daemon: {error}")),
     };
     let mut other = None;
     for _ in 0..10 {
@@ -361,7 +526,7 @@ async fn health(hint: &str) -> Result<String, String> {
             "the daemon that answers has another version ({version}): it did NOT restart. Look at: \
              {hint}"
         )),
-        None => Ok(format!("the daemon does not answer. Look at: {hint}")),
+        None => Err(format!("the daemon does not answer. Look at: {hint}")),
     }
 }
 
@@ -382,15 +547,24 @@ fn main() -> ExitCode {
             .block_on(inband::daemon::run(dir))
             .map(|()| ExitCode::SUCCESS)
             .map_err(|error| error.to_string()),
-        Command::Hook { client } => runtime.block_on(hook(client)).map(|()| ExitCode::SUCCESS),
+        Command::Hook { client } => runtime.block_on(hook(client)),
         Command::Start { dir } => start(dir).map(|()| ExitCode::SUCCESS),
         Command::Install {
             client,
             no_service,
             binary,
+            json,
+            events,
         } => runtime
-            .block_on(install(client, no_service, binary))
+            .block_on(install(InstallArgs {
+                client,
+                no_service,
+                binary,
+                json,
+                events,
+            }))
             .map(|()| ExitCode::SUCCESS),
+        Command::Agents => agents().map(|()| ExitCode::SUCCESS),
         Command::Uninstall { purge } => uninstall(purge).map(|()| ExitCode::SUCCESS),
         Command::Shim { codex } => runtime
             .block_on(inband::shim::run(codex))

@@ -72,6 +72,18 @@ pub fn process_info(id: u32) -> Option<ProcessInfo> {
     Some(ProcessInfo { args, env })
 }
 
+/// Returns the command lines of the processes of this user, the program first.
+#[must_use]
+pub fn command_lines() -> Vec<Vec<String>> {
+    process::command_lines()
+}
+
+/// Returns `true` when a process with this id runs.
+#[must_use]
+pub fn is_process(id: u32) -> bool {
+    process::exists(id)
+}
+
 /// The install layouts: where the binary and the data go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum System {
@@ -160,6 +172,28 @@ mod process_tests {
         );
         assert!(info.env.contains_key("PATH"));
         assert_eq!(process_info(child.id()), None, "it ended");
+    }
+
+    /// The process of another user is not one that this user must open again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_processes_of_this_user_are_listed() {
+        use std::os::unix::fs::MetadataExt as _;
+        let own = std::fs::metadata("/proc/self").unwrap().uid();
+        let lines = command_lines();
+        let of_others = std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.metadata().is_ok_and(|meta| meta.uid() != own))
+            .filter_map(|entry| std::fs::read(entry.path().join("cmdline")).ok())
+            .filter(|line| !line.is_empty())
+            .count();
+        let of_all = std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().join("cmdline").exists())
+            .count();
+        assert!(!lines.is_empty() && (of_others == 0 || lines.len() < of_all));
     }
 }
 
