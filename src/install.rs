@@ -600,6 +600,13 @@ pub(crate) fn is_our_hook(command: &str, client: &str, binaries: &[PathBuf]) -> 
     let Some(program) = one_word(program) else {
         return false;
     };
+    let slashes = |text: &str| text.replace('\\', "/");
+    if binaries
+        .iter()
+        .any(|binary| slashes(&binary.display().to_string()) == slashes(&program))
+    {
+        return true;
+    }
     let name = program.rsplit(['/', '\\']).next().unwrap_or(&program);
     name == "inband" || name.eq_ignore_ascii_case("inband.exe")
 }

@@ -585,7 +585,7 @@ fn a_binary_of_a_package_manager_stays_where_it_is() {
     let settings = json_file(&home.join(".claude/settings.json"));
     assert_eq!(
         commands(&settings, "SessionStart"),
-        vec![format!("{quoted} hook claude")]
+        vec![claude_command(&package)]
     );
     let unit = std::fs::read_to_string(home.join(".config/systemd/user/inband.service")).unwrap();
     assert!(
@@ -805,13 +805,13 @@ fn the_hooks_of_the_previous_binary_are_replaced() {
     given.binary = Some(package);
     install(&given, &FakeRunner::new(&[])).unwrap();
     install(&options(&home, false), &FakeRunner::new(&[])).unwrap();
-    let quoted = platform::shell_quote(&installed_binary(&home, &EnvMap::new()));
+    let binary = installed_binary(&home, &EnvMap::new());
     assert_eq!(
         commands(
             &json_file(&home.join(".claude/settings.json")),
             "SessionStart"
         ),
-        vec![format!("{quoted} hook claude")]
+        vec![claude_command(&binary)]
     );
     let _ = std::fs::remove_dir_all(&home);
 }
