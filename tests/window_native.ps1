@@ -54,7 +54,7 @@ function Wait-Window($process) {
 }
 # Saves the window. Fails when the picture is not of the window: another size, or without content, and
 # when the window is not fully inside the work area of its screen, without the taskbar.
-function Save-Window($handle, $file, $scale = 1) {
+function Save-Window($handle, $file, [double]$scale = 1) {
   $rect = New-Object Native+Rect
   [Native]::GetWindowRect($handle, [ref]$rect) | Out-Null
   $size = New-Object Drawing.Size ($rect.R - $rect.L), ($rect.B - $rect.T)
@@ -63,7 +63,7 @@ function Save-Window($handle, $file, $scale = 1) {
     throw "$file is not inside the work area $work`: $($rect.L),$($rect.T) to $($rect.R),$($rect.B)"
   }
   # As setup/src/fit.rs: 860x540, smaller when the work area has no room for it and a margin of 16.
-  $zoom = [Math]::Min(1, [Math]::Min(($work.Width / $scale - 32) / 860, ($work.Height / $scale - 32) / 540))
+  $zoom = [Math]::Min(1.0, [Math]::Min(($work.Width / $scale - 32) / 860, ($work.Height / $scale - 32) / 540))
   $width = 860 * $scale * $zoom; $height = 540 * $scale * $zoom
   if ([Math]::Abs($size.Width - $width) -gt 2 -or [Math]::Abs($size.Height - $height) -gt 2) {
     throw "$file is $($size.Width)x$($size.Height), not ${width}x$height"
