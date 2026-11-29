@@ -16,11 +16,16 @@ mod model;
 mod preview;
 mod texts;
 mod window;
+mod windows;
+mod workdir;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use workdir::WorkDir;
+
 fn main() -> ExitCode {
+    windows::load_from_system_only();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if engine::is_embedded() {
         if args.iter().any(|arg| arg.starts_with('/')) {
@@ -70,19 +75,21 @@ fn directory(args: &[String]) -> Directory {
     Directory::Own(own.parent().map(PathBuf::from).unwrap_or_default())
 }
 
-/// Starts a copy of this program. Without one, the window opens here.
-fn run_copy(directory: &std::path::Path, uninstall: bool) -> ExitCode {
-    let copy = std::env::temp_dir().join(format!("InBand-window-{}.exe", std::process::id()));
-    let started = std::env::current_exe()
-        .and_then(|own| std::fs::copy(own, &copy))
-        .and_then(|_| {
-            let mut command = std::process::Command::new(&copy);
-            command.arg(format!("{FROM}{}", directory.display()));
-            if uninstall {
-                command.arg("--uninstall");
-            }
-            command.spawn()
-        });
+/// Starts a copy of this program, in a directory of its own. Without one, the window opens here.
+fn run_copy(directory: &Path, uninstall: bool) -> ExitCode {
+    let started = std::env::current_exe().and_then(|own| {
+        let dir = WorkDir::new(&workdir::base(windows::is_elevated()))?;
+        let program = dir.program(COPY, &std::fs::read(own)?)?;
+        let mut command = std::process::Command::new(&program.path);
+        command.arg(format!("{FROM}{}", directory.display()));
+        if uninstall {
+            command.arg("--uninstall");
+        }
+        command.spawn()?;
+        // The copy removes it.
+        dir.keep();
+        Ok(())
+    });
     if started.is_ok() {
         return ExitCode::SUCCESS;
     }
@@ -90,20 +97,69 @@ fn run_copy(directory: &std::path::Path, uninstall: bool) -> ExitCode {
         .map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS)
 }
 
+/// The name of the copy.
+const COPY: &str = "InBand-window.exe";
+/// The variable that names the directory of the copy for [`CLEANUP`].
+#[cfg_attr(not(windows), allow(dead_code))]
+const COPY_DIR: &str = "INBAND_COPY";
+/// Waits, then removes the directory of the copy. The path comes from a variable: `cmd` would change a
+/// `%` in it. The programs come from the directory of the system.
+#[cfg_attr(not(windows), allow(dead_code))]
+const CLEANUP: &str = "/d /v:off /c \"\"%SystemRoot%\\System32\\ping.exe\" -n 3 127.0.0.1 >nul & rd /s /q \"%INBAND_COPY%\"\"";
+
+/// The directory to remove for a copy: only one that [`WorkDir`] made.
+fn copy_dir(own: &Path) -> Option<&Path> {
+    let dir = own.parent()?;
+    let is_copy = own.file_name()?.to_str()? == COPY;
+    (is_copy && workdir::is_name(dir.file_name()?.to_str()?)).then_some(dir)
+}
+
 /// Removes the copy after the end of this process: Windows does not remove a program that runs.
 fn remove_own_copy() {
+    let own = std::env::current_exe().unwrap_or_default();
+    let Some(dir) = copy_dir(&own) else {
+        return;
+    };
     #[cfg(windows)]
-    if let Ok(own) = std::env::current_exe() {
+    {
         use std::os::windows::process::CommandExt as _;
-        let system = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_default();
-        let mut command = engine::command(&system.join("System32").join("cmd.exe"));
-        command.raw_arg(format!(
-            "/d /c ping -n 3 127.0.0.1 >nul & del /q \"{}\"",
-            own.display()
-        ));
-        // A copy that stays is in the temporary directory of the user.
+        let root = std::env::var_os("SystemRoot").unwrap_or_default();
+        let system = Path::new(&root).join("System32");
+        let mut command = engine::command(&system.join("cmd.exe"));
+        command.env(COPY_DIR, dir).current_dir(&system);
+        command.raw_arg(CLEANUP);
+        // A copy that stays goes with a later run.
         let _ = command.spawn();
+    }
+    #[cfg(not(windows))]
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_directory_of_a_copy_is_removed() {
+        let name = format!("InBand-{}", "0a".repeat(16));
+        let copy = Path::new("/tmp").join(&name).join(COPY);
+        assert_eq!(
+            copy_dir(&copy),
+            Some(Path::new("/tmp").join(&name).as_path())
+        );
+        for other in [
+            Path::new("/tmp").join(COPY),
+            Path::new("/tmp/InBand-mine").join(COPY),
+            Path::new("/tmp").join(&name).join("other.exe"),
+            PathBuf::new(),
+        ] {
+            assert_eq!(copy_dir(&other), None, "{}", other.display());
+        }
+    }
+
+    #[test]
+    fn the_cleanup_names_no_path_and_no_program_of_the_user() {
+        assert!(CLEANUP.contains(&format!("\"%{COPY_DIR}%\"")));
+        assert!(CLEANUP.contains(r#""%SystemRoot%\System32\ping.exe""#));
     }
 }

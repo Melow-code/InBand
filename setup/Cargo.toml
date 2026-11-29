@@ -10,7 +10,7 @@ publish = false
 [workspace]
 
 [lints.rust]
-# Not "forbid": the code that Slint writes allows it.
+# Not "forbid": the code that Slint writes allows it, and src/windows.rs.
 unsafe_code = "deny"
 
 [lints.clippy]
@@ -22,10 +22,14 @@ preview = []
 
 [dependencies]
 inband = { path = ".." }
+rand = "0.10.3"
 serde_json = { version = "1.0.151", features = ["preserve_order"] }
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "software-renderer-path", "unstable-winit-030"] }
 
 sys-locale = "0.3.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
 
 [build-dependencies]
 winresource = "0.1.23"

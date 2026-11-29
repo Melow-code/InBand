@@ -181,7 +181,6 @@ mod process_tests {
         use std::os::unix::fs::MetadataExt as _;
         let own = std::fs::metadata("/proc/self").unwrap().uid();
         let lines = command_lines();
-        assert!(!lines.is_empty());
         let of_others = std::fs::read_dir("/proc")
             .unwrap()
             .flatten()
@@ -194,7 +193,7 @@ mod process_tests {
             .flatten()
             .filter(|entry| entry.path().join("cmdline").exists())
             .count();
-        assert!(of_others == 0 || lines.len() < of_all);
+        assert!(!lines.is_empty() && (of_others == 0 || lines.len() < of_all));
     }
 }
 

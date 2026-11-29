@@ -21,6 +21,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         resource.set("ProductName", "InBand");
         resource.set("FileDescription", "InBand");
         resource.compile()?;
+        // The libraries that the program names come from the directory of the system, before its
+        // first line runs. See src/windows.rs for the others.
+        if std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|env| env == "msvc") {
+            println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+        }
     }
     Ok(())
 }

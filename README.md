@@ -50,8 +50,13 @@ It downloads the binary of the latest release, checks its SHA-256 and runs
 [latest release](https://github.com/Melow-code/InBand/releases/latest). It
 connects your agents in one window, in French or in English, with no command to
 type. It does not need administrator rights. The file is not signed, so
-SmartScreen can show a warning. The window is
-[made with Slint](https://slint.dev).
+SmartScreen can show a warning. Do not run it as administrator: InBand is for one
+account, and the window asks before it goes on.
+
+<a href="https://slint.dev"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/made-with-slint-dark.svg">
+  <img src="docs/made-with-slint-light.svg" alt="Made with Slint" height="60">
+</picture></a>
 
 `inband install`:
 
@@ -67,7 +72,7 @@ SmartScreen can show a warning. The window is
 
 Read the lines below "Still to do" at the end of its output, if there are any.
 When Codex opens, it asks you to review the hooks of InBand: accept them. Without
-systemd,
+systemd, the install says that the daemon does not run:
 start the daemon with `inband start`.
 
 To upgrade, install again. A v1 install migrates, see

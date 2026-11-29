@@ -2524,6 +2524,7 @@ dependencies = [
  "sysinfo",
  "thiserror 2.0.21",
  "tokio",
+ "toml_edit",
  "toon-format",
  "url",
 ]
@@ -2533,10 +2534,12 @@ name = "inband-setup"
 version = "2.2.0"
 dependencies = [
  "inband",
+ "rand",
  "serde_json",
  "slint",
  "slint-build",
  "sys-locale",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 
@@ -5204,6 +5207,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
 dependencies = [
  "indexmap",
+ "serde_core",
+ "serde_spanned",
  "toml_datetime",
  "toml_parser",
  "toml_writer",

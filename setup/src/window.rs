@@ -40,6 +40,8 @@ struct App {
     queue: VecDeque<Message>,
     last_step: Instant,
     after_language: Phase,
+    /// The user asked to try again before the last try ended.
+    again: bool,
     /// The window was closed: the install ends without it.
     hidden: bool,
 }
@@ -68,10 +70,10 @@ pub fn run(installed: Option<PathBuf>, uninstall: bool) -> Result<(), slint::Pla
     } else {
         model.set_found(&engine::found());
     }
-    let first = if uninstall {
-        Phase::UninstallAsk
-    } else {
-        Phase::Start
+    let first = match (uninstall, crate::windows::is_elevated()) {
+        (true, _) => Phase::UninstallAsk,
+        (false, true) => Phase::Elevated,
+        (false, false) => Phase::Start,
     };
     model.phase = if system.is_some() {
         first
@@ -87,6 +89,7 @@ pub fn run(installed: Option<PathBuf>, uninstall: bool) -> Result<(), slint::Pla
         queue: VecDeque::new(),
         last_step: Instant::now(),
         after_language: first,
+        again: false,
         hidden: false,
     }));
     #[cfg(feature = "preview")]
@@ -198,8 +201,10 @@ fn primary(app: &mut App, window: &SetupWindow) {
             app.model.set_found(&engine::found());
         }
         Phase::Start | Phase::Failed(_) => start_install(app),
-        Phase::UninstallAsk | Phase::UninstallFailed => start_uninstall(app, window.get_checked()),
-        Phase::Done | Phase::Uninstalled => close(app, window),
+        Phase::UninstallAsk | Phase::UninstallFailed(_) => {
+            start_uninstall(app, window.get_checked())
+        }
+        Phase::Done | Phase::Uninstalled | Phase::Elevated => close(app, window),
         Phase::Running | Phase::Uninstalling => {}
     }
     show(app, window);
@@ -211,6 +216,7 @@ fn secondary(app: &mut App, window: &SetupWindow) {
             app.language = Language::English;
             app.model.phase = app.after_language;
         }
+        Phase::Elevated => app.model.phase = Phase::Start,
         Phase::Start if app.installed.is_some() && app.model.installed => {
             for agent in &mut app.model.agents {
                 if agent.is_here() {
@@ -225,11 +231,15 @@ fn secondary(app: &mut App, window: &SetupWindow) {
 }
 
 fn start_install(app: &mut App) {
-    if app.worker.is_some() {
-        return;
-    }
     app.model.start();
     app.last_step = Instant::now();
+    // What the last try still says is not about this one.
+    app.queue.clear();
+    if app.worker.is_some() {
+        app.again = true;
+        return;
+    }
+    app.again = false;
     #[cfg(feature = "preview")]
     if let Some(film) = crate::preview::film() {
         app.worker = Some(film);
@@ -251,19 +261,29 @@ fn start_uninstall(app: &mut App, purge: bool) {
     app.worker = Some(engine::uninstall(&installed, purge, &app.logs));
 }
 
-/// Takes what the worker sent, and shows one step of it at a time.
-fn tick(app: &mut App, window: &SetupWindow) {
-    if let Some(worker) = &app.worker {
-        loop {
-            match worker.try_recv() {
-                Ok(message) => app.queue.push_back(message),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    app.worker = None;
-                    break;
-                }
+/// Takes what the worker sent. After "Try again", the rest of the last try goes away.
+fn receive(app: &mut App) {
+    let Some(worker) = &app.worker else {
+        return;
+    };
+    loop {
+        match worker.try_recv() {
+            Ok(message) if !app.again => app.queue.push_back(message),
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                app.worker = None;
+                return;
             }
         }
+    }
+}
+
+/// Takes what the worker sent, and shows one step of it at a time.
+fn tick(app: &mut App, window: &SetupWindow) {
+    receive(app);
+    if app.worker.is_none() && app.again {
+        start_install(app);
     }
     if app.hidden {
         if app.worker.is_none() {
@@ -281,11 +301,7 @@ fn tick(app: &mut App, window: &SetupWindow) {
     match message {
         Message::Event(event) => app.model.event(&event),
         Message::Ended(code) if app.model.phase == Phase::Uninstalling => {
-            app.model.phase = if code == Some(0) {
-                Phase::Uninstalled
-            } else {
-                Phase::UninstallFailed
-            };
+            app.model.uninstalled(code);
         }
         Message::Ended(code) => app.model.ended(code),
     }
@@ -386,5 +402,39 @@ fn set_model(window: &SetupWindow, agents: Vec<ui::Agent>) {
         }
     } else {
         window.set_agents(ModelRc::new(VecModel::from(agents)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "Try again" while the last try still ends: its end is not the end of the new one.
+    #[test]
+    fn the_end_of_the_last_try_does_not_end_the_next() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut app = App {
+            model: Model::new(true),
+            language: Language::English,
+            installed: None,
+            logs: Logs::new(),
+            worker: Some(receiver),
+            queue: VecDeque::from([Message::Ended(Some(1))]),
+            last_step: Instant::now(),
+            after_language: Phase::Start,
+            again: false,
+            hidden: false,
+        };
+        start_install(&mut app);
+        assert_eq!(app.model.phase, Phase::Running);
+        assert!(app.again && app.queue.is_empty());
+        sender.send(Message::Ended(Some(1))).unwrap();
+        receive(&mut app);
+        assert!(app.worker.is_some() && app.queue.is_empty());
+        drop(sender);
+        receive(&mut app);
+        // Now the next try can start.
+        assert!(app.worker.is_none() && app.again && app.queue.is_empty());
+        assert_eq!(app.model.phase, Phase::Running);
     }
 }

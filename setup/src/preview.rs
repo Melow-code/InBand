@@ -23,6 +23,8 @@ pub fn apply(model: &mut Model, window: &SetupWindow) {
     model.installed = false;
     let (phase, plugs, reopen) = match state.as_str() {
         "language" => (Phase::Language, [Rest; 3], false),
+        "elevated" => (Phase::Elevated, [Rest; 3], false),
+        "uninstall-other" => (Phase::UninstallFailed(Failure::Other), [Rest; 3], false),
         "start" | "film" => (Phase::Start, [Rest; 3], false),
         "start-two" => (Phase::Start, [Rest, Absent, Rest], false),
         "start-one" => (Phase::Start, [Absent, Rest, Absent], false),
@@ -59,7 +61,7 @@ pub fn apply(model: &mut Model, window: &SetupWindow) {
         "uninstall" => (Phase::UninstallAsk, [Ready; 3], false),
         "uninstalling" => (Phase::Uninstalling, [Rest; 3], false),
         "uninstalled" => (Phase::Uninstalled, [Rest; 3], false),
-        "uninstall-failed" => (Phase::UninstallFailed, [Rest; 3], false),
+        "uninstall-failed" => (Phase::UninstallFailed(Failure::Busy), [Rest; 3], false),
         _ => return,
     };
     model.phase = phase;

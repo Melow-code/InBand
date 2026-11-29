@@ -50,6 +50,8 @@ pub enum Failure {
 pub enum Phase {
     /// The question of the language.
     Language,
+    /// The user started the setup as administrator: it asks first.
+    Elevated,
     Start,
     Running,
     Done,
@@ -57,7 +59,7 @@ pub enum Phase {
     UninstallAsk,
     Uninstalling,
     Uninstalled,
-    UninstallFailed,
+    UninstallFailed(Failure),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,7 +81,7 @@ pub struct Model {
 }
 
 /// The exit codes of Inno Setup when a program holds a file: the setup cannot start to install.
-const EXIT_BUSY: [i32; 2] = [7, 8];
+pub const EXIT_BUSY: [i32; 2] = [7, 8];
 
 impl Model {
     #[must_use]
@@ -158,6 +160,15 @@ impl Model {
             }
             _ => {}
         }
+    }
+
+    /// The uninstaller ended.
+    pub fn uninstalled(&mut self, code: Option<i32>) {
+        self.phase = match code {
+            Some(0) => Phase::Uninstalled,
+            Some(code) if EXIT_BUSY.contains(&code) => Phase::UninstallFailed(Failure::Busy),
+            _ => Phase::UninstallFailed(Failure::Other),
+        };
     }
 
     /// The installer ended. Without a result, it did not come to the agents.
@@ -295,6 +306,21 @@ mod tests {
             // The retry.
             model.start();
             assert_eq!(model.phase, Phase::Running);
+        }
+    }
+
+    #[test]
+    fn an_uninstall_tells_its_cause() {
+        for (code, phase) in [
+            (Some(0), Phase::Uninstalled),
+            (Some(7), Phase::UninstallFailed(Failure::Busy)),
+            (Some(1), Phase::UninstallFailed(Failure::Other)),
+            (None, Phase::UninstallFailed(Failure::Other)),
+        ] {
+            let mut model = model(&["claude"]);
+            model.unplug();
+            model.uninstalled(code);
+            assert_eq!(model.phase, phase);
         }
     }
 

@@ -320,14 +320,16 @@ pub fn texts(language: Language, model: &Model) -> Texts {
             primary: language.pick("Fermer", "Close"),
             ..Texts::default()
         },
-        Phase::UninstallFailed => Texts {
-            title: language.pick("Fermez vos agents.", "Close your agents."),
+        // The same words as a failed install, for the same causes.
+        Phase::UninstallFailed(failure) => failed(language, model, failure),
+        Phase::Elevated => Texts {
+            title: language.pick("Sans administrateur.", "No administrator."),
             body: language.pick(
-                "Claude Code, Codex ou OpenCode utilise InBand. Fermez-les, puis réessayez.",
-                "Claude Code, Codex or OpenCode uses InBand. Close them, then try again.",
+                "InBand n’a pas besoin de ces droits. Lancé ainsi, il s’installe pour le compte de l’administrateur, peut-être pas le vôtre.",
+                "InBand does not need these rights. Started this way, it installs for the account of the administrator, maybe not yours.",
             ),
-            primary: language.pick("Réessayer", "Try again"),
-            details: language.pick("Détails", "Details"),
+            primary: language.pick("Fermer", "Close"),
+            secondary: language.pick("Continuer", "Continue"),
             ..Texts::default()
         },
     }

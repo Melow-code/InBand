@@ -17,15 +17,20 @@ Added
 Changed
 
 - The install writes the Codex MCP server in `config.toml` itself, so it needs no
-  Codex CLI. The other lines of the file stay byte for byte.
-- A daemon that does not answer is a failed install.
+  Codex CLI. A TOML parser checks the file, and the other settings stay as they are.
+- A daemon that does not answer, or that nothing starts, is a failed install, unless
+  you ask for `--no-service`.
 - On Windows, the Claude Code hook has no quotes, or is in the exec form.
+- The waiting hook needs Claude Code 2.1.290.
 
 Fixed
 
 - The hooks of Claude Code did not run on Windows without Git Bash.
-- `inband uninstall` keeps the InBand command files that were there before the
-  install, and the directories that the install did not make.
+- `inband uninstall` removes the files of every release also without a record of the
+  install, keeps the InBand commands that you changed, and keeps the directories that
+  the install did not make.
+- Without `claude`, the install changes `~/.claude.json` without a rewrite, after a
+  copy. It starts again when Claude Code wrote the file in between.
 - `inband uninstall` does not ask to run the binary that it removed.
 - The install finds `claude` and `codex` in `~/.local/bin` and, on Windows, in the
   directory of npm, when they are not on the `PATH`.

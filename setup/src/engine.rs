@@ -8,7 +8,10 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::model::EXIT_BUSY;
 use crate::texts::Language;
+use crate::windows;
+use crate::workdir::{self, Program, WorkDir};
 
 /// The installer, or nothing in the window of an installed InBand.
 const EMBEDDED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/engine.bin"));
@@ -32,33 +35,13 @@ pub fn is_embedded() -> bool {
     !EMBEDDED.is_empty()
 }
 
-/// A temporary directory of this process, removed at the end.
-pub struct WorkDir(PathBuf);
-
-impl WorkDir {
-    /// # Errors
-    ///
-    /// Returns an error when the directory cannot be made.
-    pub fn new() -> std::io::Result<Self> {
-        let dir = std::env::temp_dir().join(format!("InBand-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        Ok(Self(dir))
-    }
-
-    fn engine(&self) -> std::io::Result<PathBuf> {
-        let path = self.0.join("InBand-Engine.exe");
-        if !path.exists() {
-            std::fs::write(&path, EMBEDDED)?;
-        }
-        Ok(path)
-    }
+/// A directory for this run, and the installer in it.
+fn engine_dir() -> std::io::Result<WorkDir> {
+    WorkDir::new(&workdir::base(windows::is_elevated()))
 }
 
-impl Drop for WorkDir {
-    fn drop(&mut self) {
-        // A file that a scanner still holds stays in the temporary directory of the user.
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn engine(dir: &WorkDir) -> std::io::Result<Program> {
+    dir.program("InBand-Engine.exe", EMBEDDED)
 }
 
 /// Returns a command that opens no console.
@@ -84,8 +67,9 @@ pub fn command(program: &Path) -> Command {
 ///
 /// Returns an error when the installer cannot start.
 pub fn pass_through(args: &[String]) -> std::io::Result<i32> {
-    let dir = WorkDir::new()?;
-    let status = command(&dir.engine()?).args(args).status()?;
+    let dir = engine_dir()?;
+    let engine = engine(&dir)?;
+    let status = command(&engine.path).args(args).status()?;
     Ok(status.code().unwrap_or(1))
 }
 
@@ -124,10 +108,15 @@ fn run_install(
     log: &Path,
     sender: &Sender<Message>,
 ) -> Option<i32> {
-    let dir = WorkDir::new().ok()?;
-    let events = dir.0.join("events.jsonl");
+    let dir = engine_dir().ok()?;
+    let events = dir.path().join("events.jsonl");
     std::fs::write(&events, "").ok()?;
-    let mut command = if let Some(installed) = installed {
+    // Held until the installer ends.
+    let engine = match installed {
+        Some(_) => None,
+        None => Some(engine(&dir).ok()?),
+    };
+    let mut command = if let (Some(installed), None) = (installed, &engine) {
         let binary = installed.join("inband.exe");
         let mut command = command(&binary);
         command.args(["install", "--binary"]).arg(&binary);
@@ -139,7 +128,7 @@ fn run_install(
         }
         command
     } else {
-        let mut command = command(&dir.engine().ok()?);
+        let mut command = command(&engine.as_ref()?.path);
         command.args(SILENT);
         command.arg(format!("/LANG={}", language.inno()));
         command.arg(format!("/LOG={}", log.display()));
@@ -217,11 +206,21 @@ pub fn uninstall(installed: &Path, purge: bool, logs: &Logs) -> Receiver<Message
                 }
                 Some(i32::from(program.exists()))
             }
+            _ if is_in_use(&log) => Some(EXIT_BUSY[0]),
             code => code,
         };
         let _ = sender.send(Message::Ended(code));
     });
     receiver
+}
+
+/// Returns `true` when the log of an uninstall says that a program holds a file of InBand. Any other
+/// cause is in the log only: to close the agents would not help.
+fn is_in_use(log: &Path) -> bool {
+    std::fs::read(log).is_ok_and(|bytes| {
+        let text = String::from_utf8_lossy(&bytes);
+        text.contains("InBand is in use") || text.contains("is in use by process")
+    })
 }
 
 /// The agents of this PC.
@@ -246,6 +245,24 @@ pub fn open_details(logs: &Logs) {
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn only_a_file_in_use_asks_to_close_the_agents() {
+        let path = std::env::temp_dir().join(format!("inband-in-use-{}", std::process::id()));
+        for (text, in_use) in [
+            (
+                "inband uninstall\r\n  FAILED: C:\\x\\inband.exe is in use by process 7: close",
+                true,
+            ),
+            ("\u{feff}2026 InBand is in use", true),
+            ("  FAILED: C:\\x\\settings.json is not valid JSON", false),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(is_in_use(&path), in_use, "{text}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(!is_in_use(&path));
+    }
 
     #[test]
     fn only_complete_lines_are_events() {
