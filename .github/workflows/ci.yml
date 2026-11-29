@@ -74,9 +74,9 @@ jobs:
         run: |
           cargo fmt --check
           if ($LASTEXITCODE) { exit 1 }
-          cargo clippy --release --all-targets --all-features --locked -- -D warnings
+          cargo clippy --all-targets --all-features --locked -- -D warnings
           if ($LASTEXITCODE) { exit 1 }
-          cargo test --release --locked
+          cargo test --locked
 
       - name: Build the setup
         run: |
@@ -89,6 +89,9 @@ jobs:
           packaging/windows/setup_inno.ps1
           packaging/windows/build.ps1 target/release/inband.exe inband-window.exe $version
           packaging/windows/window.ps1 InBand-Setup.exe InBand-Engine.exe
+          # The same window, built faster.
+          $env:CARGO_PROFILE_RELEASE_LTO = 'false'
+          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '16'
           packaging/windows/window.ps1 preview-setup.exe InBand-Engine.exe -Features preview
           packaging/windows/window.ps1 preview-window.exe -Features preview
 
