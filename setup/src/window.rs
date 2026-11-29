@@ -202,7 +202,7 @@ fn primary(app: &mut App, window: &SetupWindow) {
         }
         Phase::Start | Phase::Failed(_) => start_install(app),
         Phase::UninstallAsk | Phase::UninstallFailed(_) => {
-            start_uninstall(app, window.get_checked())
+            start_uninstall(app, window.get_checked());
         }
         Phase::Done | Phase::Uninstalled | Phase::Elevated => close(app, window),
         Phase::Running | Phase::Uninstalling => {}

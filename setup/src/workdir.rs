@@ -38,11 +38,7 @@ impl WorkDir {
     /// Returns an error when the directory cannot be made, or exists.
     pub fn new(base: &Path) -> std::io::Result<Self> {
         remove_stale(base, SystemTime::now());
-        let name: String = rand::random::<[u8; NAME_CHARS / 2]>()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let path = base.join(format!("{PREFIX}{name}"));
+        let path = base.join(format!("{PREFIX}{:0NAME_CHARS$x}", rand::random::<u128>()));
         std::fs::create_dir(&path)?;
         Ok(Self { path, keep: false })
     }

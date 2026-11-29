@@ -1,7 +1,7 @@
 //! Writes the licences of the libraries in the Windows setup: the window, and the `inband` program
 //! that it contains. It reads the sources that cargo already has, and downloads nothing.
 //!
-//! usage: cargo run --example third_party > packaging/windows/third-party-licences.txt
+//! usage: `cargo run --example third_party > packaging/windows/third-party-licences.txt`
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

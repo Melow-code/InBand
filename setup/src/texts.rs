@@ -292,7 +292,6 @@ pub fn texts(language: Language, model: &Model) -> Texts {
             details: language.pick("Détails", "Details"),
             ..Texts::default()
         },
-        Phase::Failed(failure) => failed(language, model, failure),
         Phase::UninstallAsk => Texts {
             title: language.pick("Tout débrancher ?", "Unplug it all?"),
             body: language.pick(
@@ -320,8 +319,10 @@ pub fn texts(language: Language, model: &Model) -> Texts {
             primary: language.pick("Fermer", "Close"),
             ..Texts::default()
         },
-        // The same words as a failed install, for the same causes.
-        Phase::UninstallFailed(failure) => failed(language, model, failure),
+        // The same words for the same causes.
+        Phase::Failed(failure) | Phase::UninstallFailed(failure) => {
+            failed(language, model, failure)
+        }
         Phase::Elevated => Texts {
             title: language.pick("Sans administrateur.", "No administrator."),
             body: language.pick(

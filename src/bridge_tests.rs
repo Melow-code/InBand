@@ -1282,13 +1282,13 @@ async fn a_session_that_waits_wakes_once_for_its_mail() {
     };
     assert_eq!(wait().await.unwrap(), WakeWait::Timeout);
 
-    let (first, sent) = tokio::join!(wait(), async {
+    let (first, mailed) = tokio::join!(wait(), async {
         tokio::time::sleep(Duration::from_secs(1)).await;
         send("task")
     });
     let woken = first.unwrap();
     assert!(matches!(woken, WakeWait::Wake { unread: 1, .. }));
-    assert!(sent.notify["claude-work-0002"].starts_with("wake-session"));
+    assert!(mailed.notify["claude-work-0002"].starts_with("wake-session"));
     // The wake was lost on its way: it comes again, after the debounce time.
     assert_eq!(wait().await.unwrap(), WakeWait::Timeout);
     age(31);
