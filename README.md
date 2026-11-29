@@ -17,13 +17,10 @@ than one client. If you use only Claude Code, look first at its built-in
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/demo-still.png">
-  <img src="docs/demo.gif" alt="Five steps. 1: the Claude Code session types /lead demo, the Codex session types $join demo. 2: the user asks the lead to have the worker run its tests. 3: Codex runs them, one of three fails. 4: the result arrives in the Claude Code session. 5: the lead tells the user that test_discount failed.">
+  <img src="docs/demo.webp" alt="Animation in two parts. First, a cursor copies messages between Claude Code, Codex and OpenCode, faster and faster. Then cables connect the three. The lead, Claude Code, gets one request. OpenCode writes the code, Codex writes and runs the tests. One test fails, the lead sends it back, OpenCode fixes it, and the three tests pass.">
 </picture>
 
-*InBand 2.1.0 with Claude Code 2.1.332 and Codex 0.172.0. A script gives the
-answers of the two models. The mail and the test run are real. The InBand
-tools are approved before the recording. The screens show only the lines that
-matter, and the timing is edited.*
+*An illustration of a team with a lead and two workers, not a recording.*
 
 [Install](#install) · [First run](#first-run) · [Teams](#teams) ·
 [Limits](#limits) · [Uninstall](#uninstall) · [Reference](docs/reference.md)
