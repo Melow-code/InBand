@@ -23,12 +23,14 @@ function Test-Hook($profileDir, $old) {
   $variables = @{
     USERPROFILE = $profileDir; HOME = $profileDir; LOCALAPPDATA = (Join-Path $profileDir 'local')
     ANTHROPIC_BASE_URL = "http://127.0.0.1:$port"; ANTHROPIC_API_KEY = 'mock'
-    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'; DISABLE_AUTOUPDATER = '1'; CLAUDE_CONFIG_DIR = $null
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'; DISABLE_AUTOUPDATER = '1'
   }
   foreach ($name in $variables.Keys) {
     $saved[$name] = [Environment]::GetEnvironmentVariable($name)
     [Environment]::SetEnvironmentVariable($name, $variables[$name])
   }
+  # Not through SetEnvironmentVariable: PowerShell makes an empty text of $null.
+  Remove-Item Env:CLAUDE_CONFIG_DIR -ErrorAction SilentlyContinue
   try {
     $installed = & $Binary install --no-service --binary (Join-Path $profileDir 'inband.exe') 2>&1
     if ($LASTEXITCODE -ne 0) { $installed | Out-Host; throw 'the install failed' }

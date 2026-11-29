@@ -3,6 +3,7 @@
 //! `INBAND_PREVIEW` names the state, `INBAND_PREVIEW_LANG` the language (`fr`, `en`) and
 //! `INBAND_PREVIEW_THEME` the theme (`light`, `dark`).
 
+use crate::engine::Message;
 use crate::model::Plug::{Absent, Confirm, Failed, Ready, Rest, Working};
 use crate::model::{Failure, Model, Phase};
 use crate::texts::Language;
@@ -22,7 +23,7 @@ pub fn apply(model: &mut Model, window: &SetupWindow) {
     model.installed = false;
     let (phase, plugs, reopen) = match state.as_str() {
         "language" => (Phase::Language, [Rest; 3], false),
-        "start" => (Phase::Start, [Rest; 3], false),
+        "start" | "film" => (Phase::Start, [Rest; 3], false),
         "start-two" => (Phase::Start, [Rest, Absent, Rest], false),
         "start-one" => (Phase::Start, [Absent, Rest, Absent], false),
         "none" => (Phase::Start, [Absent; 3], false),
@@ -37,10 +38,7 @@ pub fn apply(model: &mut Model, window: &SetupWindow) {
         }
         "run-1" => (Phase::Running, [Working, Rest, Rest], false),
         "run-3" => (Phase::Running, [Ready, Confirm, Working], false),
-        "run-daemon" => {
-            model.daemon_starts = true;
-            (Phase::Running, [Ready, Confirm, Ready], false)
-        }
+        "run-daemon" => (Phase::Running, [Ready, Confirm, Ready], false),
         "done" => (Phase::Done, [Ready, Confirm, Ready], false),
         "done-reopen" => (Phase::Done, [Ready, Confirm, Ready], true),
         "done-ready" => (Phase::Done, [Ready, Ready, Ready], false),
@@ -69,4 +67,35 @@ pub fn apply(model: &mut Model, window: &SetupWindow) {
         agent.plug = plug;
         agent.reopen = reopen && agent.id != "opencode";
     }
+}
+
+/// With `film`, the events of an install that goes as fast as a real one.
+pub fn film() -> Option<std::sync::mpsc::Receiver<Message>> {
+    if std::env::var("INBAND_PREVIEW").ok()? != "film" {
+        return None;
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let agent = |id: &str, state: &str| serde_json::json!({ "event": "agent", "agent": id, "state": state, "reopen": false });
+        let mut agents = Vec::new();
+        for (id, state) in [
+            ("claude", "ready"),
+            ("codex", "confirm"),
+            ("opencode", "ready"),
+        ] {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let start = serde_json::json!({ "event": "agent-start", "agent": id });
+            let _ = sender.send(Message::Event(start));
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let _ = sender.send(Message::Event(agent(id, state)));
+            agents.push(agent(id, state));
+        }
+        let _ = sender.send(Message::Event(
+            serde_json::json!({ "event": "daemon-start" }),
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let result = serde_json::json!({ "event": "result", "ok": true, "daemon": "running", "agents": agents });
+        let _ = sender.send(Message::Event(result));
+    });
+    Some(receiver)
 }

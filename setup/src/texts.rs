@@ -91,8 +91,8 @@ fn agent_row(language: Language, agent: &Agent) -> String {
     match (agent.plug, agent.reopen) {
         (Plug::Ready, false) => language.pick("Prêt", "Ready"),
         (Plug::Ready, true) => language.pick(
-            "Il est ouvert : fermez-le, puis rouvrez-le.",
-            "It is open: close it, then open it again.",
+            "Fermez-le, puis rouvrez-le.",
+            "Close it, then open it again.",
         ),
         (Plug::Confirm, false) => language.pick(
             "À son ouverture, il vous demande d’accepter InBand.",
@@ -141,10 +141,10 @@ fn start(language: Language, model: &Model) -> Texts {
         .collect();
     if here.is_empty() {
         return Texts {
-            title: language.pick("Aucun agent sur ce PC.", "No agent on this PC."),
+            title: language.pick("Aucun agent.", "No agent."),
             body: language.pick(
-                "InBand relie Claude Code, Codex et OpenCode. Installez l’un d’eux, puis cherchez à nouveau.",
-                "InBand connects Claude Code, Codex and OpenCode. Install one of them, then search again.",
+                "InBand relie Claude Code, Codex et OpenCode. Aucun n’est sur ce PC : installez l’un d’eux, puis cherchez à nouveau.",
+                "InBand connects Claude Code, Codex and OpenCode. None of them is on this PC: install one, then search again.",
             ),
             primary: language.pick("Chercher", "Search"),
             secondary: language.pick("Fermer", "Close"),
@@ -154,7 +154,7 @@ fn start(language: Language, model: &Model) -> Texts {
     let names = list(language, &here);
     if model.installed && !model.has_engine {
         return Texts {
-            title: language.pick("InBand est installé.", "InBand is installed."),
+            title: language.pick("InBand est là.", "InBand is here."),
             body: language.pick(
                 "Vérifiez que vos agents sont bien branchés, ou branchez un nouvel agent.",
                 "Check that your agents are connected, or connect a new one.",
@@ -166,7 +166,7 @@ fn start(language: Language, model: &Model) -> Texts {
     }
     if model.installed {
         return Texts {
-            title: language.pick("Mettez InBand à jour.", "Update InBand."),
+            title: language.pick("Nouvelle version.", "New version."),
             body: language.pick(
                 "Vos messages et vos réglages restent en place.",
                 "Your messages and your settings stay in place.",
@@ -176,19 +176,20 @@ fn start(language: Language, model: &Model) -> Texts {
         };
     }
     Texts {
-        title: language.pick(
-            "Branchez vos agents ensemble.",
-            "Connect your agents together.",
-        ),
+        title: language.pick("Faites-les parler.", "Let them talk."),
         body: match (language, here.len()) {
             (Language::French, 1) => {
-                format!("{names} est sur ce PC. InBand met ses sessions en relation.")
+                format!("{names} est sur ce PC. InBand branche ses sessions ensemble.")
             }
-            (Language::French, _) => format!("{names} sont sur ce PC. InBand les met en relation."),
+            (Language::French, _) => {
+                format!("{names} sont sur ce PC. InBand les branche ensemble.")
+            }
             (Language::English, 1) => {
-                format!("{names} is on this PC. InBand connects its sessions.")
+                format!("{names} is on this PC. InBand plugs its sessions together.")
             }
-            (Language::English, _) => format!("{names} are on this PC. InBand connects them."),
+            (Language::English, _) => {
+                format!("{names} are on this PC. InBand plugs them together.")
+            }
         },
         primary: language.pick("Brancher", "Connect"),
         ..Texts::default()
@@ -196,18 +197,7 @@ fn start(language: Language, model: &Model) -> Texts {
 }
 
 fn running(language: Language, model: &Model) -> Texts {
-    let working = model
-        .agents
-        .iter()
-        .find(|agent| agent.plug == Plug::Working);
-    let title = match (working, model.daemon_starts) {
-        (Some(agent), _) => match language {
-            Language::French => format!("{},\nen cours…", agent.name),
-            Language::English => format!("Connecting\n{}…", agent.name),
-        },
-        (None, true) => language.pick("On ouvre la ligne…", "Opening the line…"),
-        (None, false) => language.pick("On prépare la ligne…", "Preparing the line…"),
-    };
+    let title = language.pick("On branche…", "Plugging in…");
     let done: Vec<&str> = model
         .agents
         .iter()
@@ -232,21 +222,21 @@ fn running(language: Language, model: &Model) -> Texts {
 fn failed(language: Language, model: &Model, failure: Failure) -> Texts {
     let (title, body) = match failure {
         Failure::Agent => (
-            language.pick("Un branchement a échoué.", "One connection failed."),
+            language.pick("Un câble résiste.", "One cable resists."),
             String::new(),
         ),
         Failure::Daemon => (
-            language.pick("La ligne ne s’ouvre pas.", "The line does not open."),
+            language.pick("Pas de tonalité.", "No dial tone."),
             language.pick(
                 "InBand n’a pas pu démarrer sur ce PC.",
                 "InBand could not start on this PC.",
             ),
         ),
         Failure::Busy => (
-            language.pick("Vos agents sont ouverts.", "Your agents are open."),
+            language.pick("Fermez vos agents.", "Close your agents."),
             language.pick(
-                "Fermez Claude Code, Codex et OpenCode, puis réessayez.",
-                "Close Claude Code, Codex and OpenCode, then try again.",
+                "Claude Code, Codex ou OpenCode utilise InBand. Fermez-les, puis réessayez.",
+                "Claude Code, Codex or OpenCode uses InBand. Close them, then try again.",
             ),
         ),
         Failure::Other => (
@@ -289,9 +279,9 @@ pub fn texts(language: Language, model: &Model) -> Texts {
         Phase::Running => running(language, model),
         Phase::Done => Texts {
             title: if model.update {
-                language.pick("InBand est à jour.", "InBand is up to date.")
+                language.pick("À jour.", "Up to date.")
             } else {
-                language.pick("La ligne est ouverte.", "The line is open.")
+                language.pick("Ils se parlent.", "They talk.")
             },
             rows: rows(language, model),
             primary: language.pick("Terminer", "Finish"),
@@ -300,10 +290,10 @@ pub fn texts(language: Language, model: &Model) -> Texts {
         },
         Phase::Failed(failure) => failed(language, model, failure),
         Phase::UninstallAsk => Texts {
-            title: language.pick("Désinstaller InBand ?", "Uninstall InBand?"),
+            title: language.pick("Tout débrancher ?", "Unplug it all?"),
             body: language.pick(
-                "Vos agents ne pourront plus s’écrire.",
-                "Your agents will not write to each other any more.",
+                "InBand s’en va de ce PC : vos agents ne pourront plus s’écrire.",
+                "InBand leaves this PC: your agents will not write to each other any more.",
             ),
             check: language.pick(
                 "Supprimer aussi mes messages et mes réglages InBand",
@@ -318,19 +308,19 @@ pub fn texts(language: Language, model: &Model) -> Texts {
             ..Texts::default()
         },
         Phase::Uninstalled => Texts {
-            title: language.pick("InBand est désinstallé.", "InBand is uninstalled."),
+            title: language.pick("Débranché.", "Unplugged."),
             body: language.pick(
-                "Les réglages de vos agents sont comme avant.",
-                "The settings of your agents are as before.",
+                "InBand est désinstallé. Les réglages de vos agents sont comme avant.",
+                "InBand is uninstalled. The settings of your agents are as before.",
             ),
             primary: language.pick("Fermer", "Close"),
             ..Texts::default()
         },
         Phase::UninstallFailed => Texts {
-            title: language.pick("InBand est encore utilisé.", "InBand is still in use."),
+            title: language.pick("Fermez vos agents.", "Close your agents."),
             body: language.pick(
-                "Fermez Claude Code, Codex et OpenCode, puis réessayez.",
-                "Close Claude Code, Codex and OpenCode, then try again.",
+                "Claude Code, Codex ou OpenCode utilise InBand. Fermez-les, puis réessayez.",
+                "Claude Code, Codex or OpenCode uses InBand. Close them, then try again.",
             ),
             primary: language.pick("Réessayer", "Try again"),
             details: language.pick("Détails", "Details"),

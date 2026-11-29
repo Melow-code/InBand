@@ -24,7 +24,7 @@ pub use ui::SetupWindow;
 const TICK: Duration = Duration::from_millis(30);
 /// The shortest time between two steps that the window shows: a plug needs it to move. With three
 /// agents, the steps take under 4 s together, whatever the speed of the install.
-const STEP: Duration = Duration::from_millis(420);
+const STEP: Duration = Duration::from_millis(340);
 /// The horizontal places of the sockets, and how low the cord between two neighbours hangs.
 const SOCKETS: [f32; 3] = [96.0, 250.0, 404.0];
 const LOW: [f32; 2] = [440.0, 400.0];
@@ -231,6 +231,11 @@ fn start_install(app: &mut App) {
     }
     app.model.start();
     app.last_step = Instant::now();
+    #[cfg(feature = "preview")]
+    if let Some(film) = crate::preview::film() {
+        app.worker = Some(film);
+        return;
+    }
     app.worker = Some(engine::install(
         app.language,
         app.installed.clone(),
@@ -352,6 +357,7 @@ fn show(app: &App, window: &SetupWindow) {
     set_model(window, agents);
     window.set_rows(ModelRc::new(VecModel::from(rows)));
     window.set_open(model.is_open());
+    window.set_won(model.phase == Phase::Done);
     let links = model.links();
     window.set_link_1_on(!links.is_empty() && model.phase == Phase::Done);
     window.set_link_2_on(links.len() > 1 && model.phase == Phase::Done);

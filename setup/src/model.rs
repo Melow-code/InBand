@@ -74,7 +74,6 @@ pub struct Model {
     pub has_engine: bool,
     /// This run updates.
     pub update: bool,
-    pub daemon_starts: bool,
     /// The `result` event came.
     pub has_result: bool,
 }
@@ -101,7 +100,6 @@ impl Model {
             installed: false,
             has_engine,
             update: false,
-            daemon_starts: false,
             has_result: false,
         }
     }
@@ -124,7 +122,6 @@ impl Model {
     pub fn start(&mut self) {
         self.phase = Phase::Running;
         self.update = self.installed;
-        self.daemon_starts = false;
         self.has_result = false;
         for agent in &mut self.agents {
             if agent.is_here() {
@@ -142,7 +139,6 @@ impl Model {
                 }
             }
             Some("agent") => self.set_agent(event),
-            Some("daemon-start") => self.daemon_starts = true,
             Some("result") => {
                 for agent in event["agents"].as_array().into_iter().flatten() {
                     self.set_agent(agent);
@@ -258,7 +254,7 @@ mod tests {
         model.event(&agent("opencode", "absent"));
         assert_eq!(model.agents[2].plug, Plug::Absent);
         model.event(&json!({ "event": "daemon-start" }));
-        assert!(model.daemon_starts && model.phase == Phase::Running);
+        assert_eq!(model.phase, Phase::Running);
         model.event(&json!({ "event": "result", "ok": true, "daemon": "running",
             "agents": [agent("claude", "ready"), agent("codex", "confirm"), agent("opencode", "absent")] }));
         assert_eq!(model.phase, Phase::Done);
