@@ -169,8 +169,9 @@ What was tested with 2.2.0, with a local script in place of the models:
 - OpenCode 2.4.2 on Debian 13: the tools, the team commands and the wakes. OpenCode
   1.19.6 and 1.2.0: the tools and the team commands.
 - The hooks in Claude Code 2.1.332 on Windows, with and without Git Bash.
-- The Windows setup on a CI machine: each state of its window, an install and an
-  uninstall with the keyboard, and the silent install.
+- The Windows setup on a CI machine: an install in its window, with the keyboard.
+- Not tested on Windows yet: the uninstall in the window, and the silent switches
+  of the new setup.
 
 What was tested with 2.1.0:
 
