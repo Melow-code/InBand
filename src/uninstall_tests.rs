@@ -803,3 +803,23 @@ fn a_changed_plugin_does_not_run_without_its_binary() {
         assert_eq!(home.read(&format!("{plugin}.bak")), changed);
     }
 }
+
+#[test]
+fn the_file_of_claude_code_comes_back_byte_for_byte() {
+    for text in [
+        "{\"n\":1.50 ,  \"mcpServers\" : {\"x\":{ }},\r\n \"u\":\"\\u00e9\"}",
+        "{\n  \"numStartups\": 3\n}\n",
+        "{\"mcpServers\":{}}",
+        "{}",
+    ] {
+        let home = Home::new("claude-bytes", Manager::Systemd);
+        home.write("inband-build", "binary");
+        home.write(".claude.json", text);
+        home.install();
+        home.install();
+        assert!(home.read(".claude.json").contains("shim"));
+        ok(&home.uninstall(false, &FakeRunner::new(&[])));
+        assert_eq!(home.read(".claude.json"), text);
+        assert!(!home.path(".claude.json.bak").exists());
+    }
+}

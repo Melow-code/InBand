@@ -1163,3 +1163,69 @@ fn a_codex_config_that_is_not_toml_is_a_failed_agent() {
     }
     std::fs::remove_dir_all(home).unwrap();
 }
+
+/// Without the program of Claude Code, the install changes its file: the other bytes stay, and a copy
+/// goes first.
+#[test]
+fn the_file_of_claude_code_keeps_each_other_byte() {
+    let home = home("claude-json");
+    let path = home.join(".claude.json");
+    let text = "{\"n\":1.50 ,  \"mcpServers\" : {\"x\":{ }},\r\n \"u\":\"\\u00e9\"}";
+    write(&path, text);
+    // A program that fails is the same as none.
+    let runner = FakeRunner::new(&["claude"]);
+    runner.reply("mcp add", false, "no\n");
+    install(&options(&home, false), &runner).unwrap();
+    let after = std::fs::read_to_string(&path).unwrap();
+    let binary = installed_binary(&home, &EnvMap::new());
+    assert!(is_claude_server(
+        &json_file(&path)["mcpServers"]["inband"],
+        &binary
+    ));
+    assert!(
+        after.starts_with("{\"n\":1.50 ,  \"mcpServers\" : {\"x\":{ },"),
+        "{after}"
+    );
+    assert!(after.ends_with("},\r\n \"u\":\"\\u00e9\"}"));
+    let copy = home.join(".claude.json.bak");
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), text);
+    install(&options(&home, false), &runner).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// Claude Code can write its file between the read and the write of the installer.
+#[test]
+fn a_file_that_changed_in_between_is_read_again() {
+    let home = home("claude-race");
+    let path = home.join(".claude.json");
+    write(&path, "{\"a\":1}");
+    assert!(!replace_if_same(&path, Some("{\"a\":0}"), "{}").unwrap());
+    assert!(!replace_if_same(&path, None, "{}").unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":1}");
+    // It is not the text that was read for the first two times.
+    let tries = std::cell::Cell::new(0);
+    change_claude_config(&data(&home), &path, |text| {
+        tries.set(tries.get() + 1);
+        if tries.get() < 3 {
+            write(&path, &format!("{{\"a\":{}}}", tries.get() + 1));
+        }
+        json_edit::add(text, &[], "mcpServers", "{}").map(|text| (text, true))
+    })
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "{\"a\":3,\"mcpServers\":{}}"
+    );
+    let always = change_claude_config(&data(&home), &path, |text| {
+        write(&path, &format!("{text} "));
+        Some(("{}".to_owned(), false))
+    });
+    assert!(
+        always
+            .unwrap_err()
+            .to_string()
+            .contains("close Claude Code")
+    );
+    std::fs::remove_dir_all(home).unwrap();
+}

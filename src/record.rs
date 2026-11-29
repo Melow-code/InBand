@@ -26,6 +26,8 @@ const CREATED: &str = "created";
 const DIRS: &str = "dirs";
 /// The version that installed.
 const VERSION: &str = "version";
+/// The installer added the object of the MCP servers to the file.
+const SERVERS: &str = "servers";
 /// The digest of the file after the install.
 const INSTALLED: &str = "installed";
 
@@ -114,6 +116,15 @@ pub(crate) fn created(data: &Path, path: &Path) -> Result<(), InstallError> {
         return Ok(());
     }
     set(data, path, CREATED, Some(json!(true)))
+}
+
+/// Records that the installer added the object of the MCP servers to this file.
+pub(crate) fn added_servers(data: &Path, path: &Path) -> Result<(), InstallError> {
+    set(data, path, SERVERS, Some(json!(true)))
+}
+
+pub(crate) fn has_added_servers(data: &Path, path: &Path) -> Result<bool, InstallError> {
+    Ok(get(data, path, SERVERS)?.is_some())
 }
 
 /// Returns `true` when the installer made this file.

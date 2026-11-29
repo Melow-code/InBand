@@ -16,8 +16,9 @@ use crate::codex_config::{self, CodexConfigError};
 use crate::config::EnvMap;
 use crate::install::{
     InstallError, Report, Runner, codex_error, data_dir, has_v1_hook, io_error, is_our_hook,
-    json_text, package_binary, read_json, read_optional, remove_hooks, write_file,
+    json_text, package_binary, read_json, read_optional, remove_hooks, replace_if_same, write_file,
 };
+use crate::json_edit;
 use crate::record;
 use crate::service::{
     DAEMON_LOG, Manager, START_LOCK, STATE_FILE, Service, read_state, write_state,
@@ -341,11 +342,11 @@ fn remove_claude_server(
     let (_, config) = read_json(path)?;
     let Some(server) = config["mcpServers"].get("inband") else {
         report.say("no MCP server inband");
-        return record::forget(data, Some(path));
+        return remove_backup(data, path, report);
     };
     if server["args"][0] != "shim" {
         report.say("the MCP server inband does not run the shim, left untouched");
-        return record::forget(data, Some(path));
+        return remove_backup(data, path, report);
     }
     if let Some(claude) = runner.find("claude") {
         // It can write the file while a session runs.
@@ -356,24 +357,41 @@ fn remove_claude_server(
             return Ok(());
         }
     }
-    let (before, mut config) = read_json(path)?;
-    if let Some(servers) = config["mcpServers"].as_object_mut()
-        && servers.shift_remove("inband").is_some()
-    {
-        if servers.is_empty()
-            && record::is_created(data, path)?
-            && let Some(object) = config.as_object_mut()
+    remove_claude_member(data, path)?;
+    report.say("MCP server inband removed");
+    remove_backup(data, path, report)
+}
+
+/// Removes the server from the file of Claude Code, and what the install added around it. The other
+/// bytes stay. It starts again when Claude Code wrote the file in between.
+fn remove_claude_member(data: &Path, path: &Path) -> Result<(), InstallError> {
+    for _ in 0..REMOVE_TRIES {
+        let Some(before) = read_optional(path)? else {
+            return Ok(());
+        };
+        let Some(mut after) = json_edit::remove(&before, &["mcpServers"], "inband") else {
+            return Ok(());
+        };
+        let config: Value = serde_json::from_str(&after).unwrap_or_default();
+        if config["mcpServers"]
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+            && (record::has_added_servers(data, path)? || record::is_created(data, path)?)
         {
-            object.shift_remove("mcpServers");
+            after = json_edit::remove(&after, &[], "mcpServers").unwrap_or(after);
         }
-        if config.as_object().is_some_and(serde_json::Map::is_empty) {
-            remove_file(path).map_err(io_error(path))?;
-        } else {
-            write_file(path, &json_text(before.as_deref(), &config), None)?;
+        let empty = after.trim() == "{}" && record::is_created(data, path)?;
+        if replace_if_same(path, Some(&before), &after)? {
+            if empty {
+                remove_file(path).map_err(io_error(path))?;
+            }
+            return Ok(());
         }
     }
-    report.say("MCP server inband removed");
-    record::forget(data, Some(path))
+    Err(InstallError::Invalid(format!(
+        "{} changes all the time: close Claude Code, then try again",
+        path.display()
+    )))
 }
 
 /// Removes the MCP server `inband` of Codex when it runs the shim, with its approval setting. The

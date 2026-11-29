@@ -17,6 +17,7 @@ pub mod dispatch;
 pub mod hooks;
 pub mod http;
 pub mod install;
+mod json_edit;
 pub mod mcp;
 pub mod opencode_cli;
 pub mod opencode_session;

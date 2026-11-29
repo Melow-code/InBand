@@ -16,6 +16,7 @@ use crate::assets::{
 };
 use crate::codex_config::{self, CodexConfigError};
 use crate::config::{EnvMap, load_bridge_config};
+use crate::json_edit;
 use crate::platform::{self, Access};
 use crate::record;
 use crate::service::{Manager, Service};
@@ -422,6 +423,8 @@ fn create_dir(dir: &Path) -> Result<(), InstallError> {
     std::fs::create_dir_all(dir).map_err(io_error(dir))
 }
 
+/// The tries to change a file that another program writes at the same time.
+const CHANGE_TRIES: u32 = 5;
 /// The links that [`link_target`] follows: more is a loop.
 const MAX_LINKS: u32 = 40;
 
@@ -447,6 +450,17 @@ pub(crate) fn write_file(
     text: &str,
     access: Option<Access>,
 ) -> Result<(), InstallError> {
+    write_file_if(path, text, access, || Ok(true)).map(drop)
+}
+
+/// Writes a file as [`write_file`] does, when `is_right` is true just before the new file takes the
+/// place of the old one. Returns `false` when it did not.
+fn write_file_if(
+    path: &Path,
+    text: &str,
+    access: Option<Access>,
+    is_right: impl FnOnce() -> Result<bool, InstallError>,
+) -> Result<bool, InstallError> {
     let link = path;
     let path = &link_target(link).map_err(io_error(link))?;
     // The errors name the file that does not change, not the temporary one, and not the way of a
@@ -473,9 +487,15 @@ pub(crate) fn write_file(
             Some(access) => platform::set_access(&temporary, access),
             None => platform::copy_access(path, &temporary),
         })
-        .and_then(|()| std::fs::rename(&temporary, path))
-        .map_err(io_error(shown));
-    if written.is_err() {
+        .map_err(io_error(shown))
+        .and_then(|()| is_right())
+        .and_then(|right| {
+            if right {
+                std::fs::rename(&temporary, path).map_err(io_error(shown))?;
+            }
+            Ok(right)
+        });
+    if !matches!(written, Ok(true)) {
         // The first error is the useful one.
         let _ = std::fs::remove_file(&temporary);
     }
@@ -1210,7 +1230,7 @@ fn add_claude_server(setup: &Setup<'_>, report: &mut Report) -> Result<bool, Ins
         report.say("MCP server inband is there");
         return Ok(false);
     }
-    if config.as_object().is_some_and(serde_json::Map::is_empty) {
+    if !path.exists() {
         record::created(data, &path)?;
     }
     let shim = binary.display().to_string();
@@ -1228,20 +1248,75 @@ fn add_claude_server(setup: &Setup<'_>, report: &mut Report) -> Result<bool, Ins
             report.say(format!("claude mcp add failed: {}", output.trim()));
         }
     }
-    let (before, mut config) = read_json(&path)?;
+    let (_, config) = read_json(&path)?;
     if !is_claude_server(&config["mcpServers"]["inband"], binary) {
-        if !config["mcpServers"].is_object() {
-            config["mcpServers"] = json!({});
+        let server = json!({ "type": "stdio", "command": shim, "args": ["shim"], "env": {} });
+        let copied = change_claude_config(data, &path, |text| {
+            let mut text = text.to_owned();
+            for old in ["inband-channel", "inband"] {
+                text = json_edit::remove(&text, &["mcpServers"], old).unwrap_or(text);
+            }
+            let added = json_edit::add(&text, &["mcpServers"], "inband", &server.to_string());
+            let servers = json!({ "inband": server }).to_string();
+            added.map(|text| (text, false)).or_else(|| {
+                json_edit::add(&text, &[], "mcpServers", &servers).map(|text| (text, true))
+            })
+        })?;
+        if copied {
+            say_backup(data, &path, report)?;
         }
-        config["mcpServers"]["inband"] =
-            json!({ "type": "stdio", "command": shim, "args": ["shim"], "env": {} });
-        if let Some(servers) = config["mcpServers"].as_object_mut() {
-            servers.shift_remove("inband-channel");
-        }
-        write_file(&path, &json_text(before.as_deref(), &config), None)?;
     }
     report.say("MCP server inband added: the shim of each session");
     Ok(true)
+}
+
+/// Changes the file of Claude Code when its program cannot. The other bytes stay, and a copy of the
+/// file goes first. Claude Code can write the file at any time, so the change starts again when the
+/// file is not the one that was read. Returns `true` when there is a copy. `change` gives the new
+/// text, and `true` when it adds the object of the servers.
+fn change_claude_config(
+    data: &Path,
+    path: &Path,
+    change: impl Fn(&str) -> Option<(String, bool)>,
+) -> Result<bool, InstallError> {
+    for _ in 0..CHANGE_TRIES {
+        let before = read_optional(path)?;
+        let text = before
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or("{}");
+        let Some((after, adds_servers)) = change(text) else {
+            return Err(InstallError::Invalid(format!(
+                "{} has servers in a form that InBand does not change",
+                path.display()
+            )));
+        };
+        if let Some(before) = &before {
+            record::write_backup(data, path, before)?;
+        }
+        if replace_if_same(path, before.as_deref(), &after)? {
+            if adds_servers {
+                record::added_servers(data, path)?;
+            }
+            return Ok(before.is_some());
+        }
+    }
+    Err(InstallError::Invalid(format!(
+        "{} changes all the time: close Claude Code, then try again",
+        path.display()
+    )))
+}
+
+/// Writes a file when it is still as it was read: just before the new file takes its place, it is
+/// read again. Returns `false` when it changed.
+pub(crate) fn replace_if_same(
+    path: &Path,
+    before: Option<&str>,
+    after: &str,
+) -> Result<bool, InstallError> {
+    write_file_if(path, after, None, || {
+        Ok(read_optional(path)?.as_deref() == before)
+    })
 }
 
 /// Returns `true` for a Codex hook that InBand v1 wrote: it runs `scripts/codex-hook.ts` of the v1
