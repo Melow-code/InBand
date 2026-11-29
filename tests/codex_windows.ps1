@@ -34,12 +34,15 @@ base_url = "http://127.0.0.1:$port/v1"
 wire_api = "responses"
 "@ | Set-Content (Join-Path $profileDir '.codex\config.toml')
   $saved = @{}
-  $variables = @{ USERPROFILE = $profileDir; HOME = $profileDir; LOCALAPPDATA = (Join-Path $profileDir 'local') }
+  $variables = @{
+    USERPROFILE = $profileDir; HOME = $profileDir; LOCALAPPDATA = (Join-Path $profileDir 'local')
+    # Codex does not read USERPROFILE.
+    CODEX_HOME = (Join-Path $profileDir '.codex')
+  }
   foreach ($name in $variables.Keys) {
     $saved[$name] = [Environment]::GetEnvironmentVariable($name)
     [Environment]::SetEnvironmentVariable($name, $variables[$name])
   }
-  Remove-Item Env:CODEX_HOME -ErrorAction SilentlyContinue
   $daemon = $null
   try {
     $inband = Join-Path $profileDir 'inband.exe'
