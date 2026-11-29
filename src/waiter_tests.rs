@@ -46,3 +46,33 @@ fn a_process_is_alive_while_it_has_its_session() {
     assert_eq!(ClaudeProcess::find(&env, SESSION), None);
     std::fs::remove_dir_all(&home).unwrap();
 }
+
+/// A daemon that refuses the wait (another session has the mailbox, an older daemon) is not asked
+/// again: the hook ends.
+#[tokio::test]
+async fn a_refusal_ends_the_wait() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    for (status, ends) in [
+        ("403 Forbidden", true),
+        ("404 Not Found", true),
+        ("500 X", false),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = [0; 2048];
+                let _ = stream.read(&mut buffer).await;
+                let reply = format!("HTTP/1.1 {status}\r\ncontent-length: 2\r\n\r\n{{}}");
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+        let client = Client::new(&url, "claude", None).unwrap();
+        let waited = tokio::time::timeout(
+            Duration::from_secs(3),
+            wait(&client, "claude-x-0001", SESSION, SETTLE_SECONDS, || true),
+        )
+        .await;
+        assert_eq!(waited.is_ok(), ends, "{status}");
+    }
+}

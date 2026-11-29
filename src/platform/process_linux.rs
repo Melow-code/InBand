@@ -11,12 +11,16 @@ pub(super) fn read(id: u32) -> Option<(Vec<String>, Vec<String>)> {
     Some((list("cmdline")?, list("environ")?))
 }
 
-/// The command lines of the processes that this user can read.
+/// The command lines of the processes of this user.
 pub(super) fn command_lines() -> Vec<Vec<String>> {
+    use std::os::unix::fs::MetadataExt as _;
+    let owner = |path: &str| std::fs::metadata(path).map(|meta| meta.uid()).ok();
+    let own = owner("/proc/self");
     let entries = std::fs::read_dir("/proc").into_iter().flatten().flatten();
     entries
         .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
-        .filter_map(|id: u32| {
+        .filter(|id: &u32| own.is_some() && owner(&format!("/proc/{id}")) == own)
+        .filter_map(|id| {
             let bytes = std::fs::read(format!("/proc/{id}/cmdline")).ok()?;
             let text = String::from_utf8_lossy(&bytes);
             let text = text.strip_suffix('\0').unwrap_or(&text);

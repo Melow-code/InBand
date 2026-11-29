@@ -389,8 +389,17 @@ async fn run_install(
     if report.port.is_none() || args.no_service {
         return Ok(());
     }
+    *daemon = "stopped";
     if report.port_taken || report.no_manager {
-        *daemon = "stopped";
+        // Another program holds the port, or nothing here starts the daemon: no answer to ask for.
+        let line = format!(
+            "the daemon does not run: start it with {} start",
+            report.binary.display()
+        );
+        report
+            .lines
+            .push(format!("\n== Health check\n  FAILED: {line}"));
+        report.failures.push(line);
         return Ok(());
     }
     let data = install::data_dir(&home, &env);
@@ -402,7 +411,6 @@ async fn run_install(
             report.lines.push(format!("  {line}"));
         }
         Err(line) => {
-            *daemon = "stopped";
             report.lines.push(format!("  FAILED: {line}"));
             report.failures.push(line);
         }

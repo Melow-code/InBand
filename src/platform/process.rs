@@ -24,7 +24,7 @@ pub(super) fn read(id: u32) -> Option<(Vec<String>, Vec<String>)> {
     Some((text(process.cmd()), text(process.environ())))
 }
 
-/// The command lines of the processes that this user can read. A process that hides its command
+/// The command lines of the processes of this user. A process that hides its command
 /// line gives its program only.
 pub(super) fn command_lines() -> Vec<Vec<String>> {
     let Ok(mut system) = System::new() else {
@@ -35,11 +35,16 @@ pub(super) fn command_lines() -> Vec<Vec<String>> {
         true,
         ProcessRefreshKind::nothing()
             .with_cmd(UpdateKind::Always)
-            .with_exe(UpdateKind::Always),
+            .with_exe(UpdateKind::Always)
+            .with_user(UpdateKind::Always),
     );
+    let own = sysinfo::get_current_pid()
+        .ok()
+        .and_then(|id| system.process(id)?.user_id().cloned());
     system
         .processes()
         .values()
+        .filter(|process| own.is_some() && process.user_id() == own.as_ref())
         .map(|process| {
             let mut args: Vec<String> = process
                 .cmd()
