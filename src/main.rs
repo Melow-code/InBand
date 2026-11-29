@@ -125,7 +125,11 @@ enum OpencodeAction {
     Context,
     /// Wait until the session must read its mail, and print the text for it. Prints nothing when the
     /// session is in no team. Ends when stdin closes.
-    Wait,
+    Wait {
+        /// Leave the session to another process that waits for it.
+        #[arg(long)]
+        resumed: bool,
+    },
     /// Run a team command: lead <team>, join <team> or solo.
     Team {
         command: String,
@@ -216,7 +220,11 @@ async fn claude_wait(payload: &Value) -> Result<ExitCode, String> {
     let mailbox = hooks::claude_mailbox(directory, session);
     let daemon = Client::from_env("claude", env.clone()).map_err(|error| error.to_string())?;
     Ok(
-        match waiter::wait(&daemon, &mailbox, session, settle, || process.is_alive()).await {
+        match waiter::wait(&daemon, &mailbox, session, settle, false, || {
+            process.is_alive()
+        })
+        .await
+        {
             Some(text) => {
                 eprintln!("{text}");
                 ExitCode::from(2)
@@ -228,7 +236,7 @@ async fn claude_wait(payload: &Value) -> Result<ExitCode, String> {
 
 /// Waits for the mail of an `OpenCode` session. The plugin keeps stdin open: it closes when
 /// `OpenCode` ends.
-async fn opencode_wait(daemon: &Client, session: &str) -> Result<String, String> {
+async fn opencode_wait(daemon: &Client, session: &str, resumed: bool) -> Result<String, String> {
     let mailbox = opencode_cli::mailbox(session)?;
     let open = Arc::new(AtomicBool::new(true));
     let watched = Arc::clone(&open);
@@ -237,9 +245,14 @@ async fn opencode_wait(daemon: &Client, session: &str) -> Result<String, String>
         let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
         watched.store(false, Ordering::Relaxed);
     });
-    let text = waiter::wait(daemon, &mailbox, session, waiter::SETTLE_SECONDS, || {
-        open.load(Ordering::Relaxed)
-    })
+    let text = waiter::wait(
+        daemon,
+        &mailbox,
+        session,
+        waiter::SETTLE_SECONDS,
+        resumed,
+        || open.load(Ordering::Relaxed),
+    )
     .await;
     Ok(text.unwrap_or_default())
 }
@@ -264,7 +277,9 @@ async fn opencode(session: Option<&str>, action: OpencodeAction) -> Result<ExitC
                 false,
             )
         }
-        OpencodeAction::Wait => (opencode_wait(&daemon, session).await?, false),
+        OpencodeAction::Wait { resumed } => {
+            (opencode_wait(&daemon, session, resumed).await?, false)
+        }
         OpencodeAction::Team { command, arguments } => {
             match opencode_cli::team(&daemon, session, &command, &arguments).await {
                 Ok(text) => (text, false),

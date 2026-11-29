@@ -141,8 +141,8 @@ SQLite stores the mail on your computer. It stays unread until `get_messages`.
 
 Claude Code:
 
-- An idle session of a team wakes for its mail, with a background hook. At most one wake in 30 s and 20 in an hour for a session. A wake
-  is one turn of the model. See
+- An idle session of a team wakes for its mail, with a background hook. At most
+  one wake in 30 s and 20 in an hour for a session. A wake is one turn of the model. See
   [waking idle sessions](docs/reference.md#waking-idle-sessions).
 - The text of the mail is in the answer of `get_messages`, not in the wake. With
   `--dangerously-load-development-channels server:inband`, a research preview of

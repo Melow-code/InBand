@@ -106,18 +106,33 @@ async function teamCommand(sessionID, command, argument) {
  */
 function sessionWaits(wake) {
   const children = new Map();
+  const resumed = new Set();
   let closed = false;
-  function start(sessionID) {
-    if (closed || children.has(sessionID)) return;
-    const child = spawn(BIN, ["opencode", "--session", sessionID, "wait"], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+  // A resumed wait leaves the session to another OpenCode that waits for it already. The first use
+  // of the session here takes the wait.
+  function start(sessionID, isResumed = false) {
+    if (closed) return;
+    if (children.has(sessionID)) {
+      if (isResumed || !resumed.delete(sessionID)) return;
+      children.get(sessionID).kill();
+    }
+    if (isResumed) resumed.add(sessionID);
+    const args = ["opencode", "--session", sessionID, "wait", ...(isResumed ? ["--resumed"] : [])];
+    const child = spawn(BIN, args, { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
     children.set(sessionID, child);
     let text = "";
     child.stdout.on("data", (chunk) => (text += chunk));
     child.stdin.on("error", () => {});
-    child.on("error", () => children.delete(sessionID));
+    const forget = () => {
+      if (children.get(sessionID) !== child) return false;
+      children.delete(sessionID);
+      resumed.delete(sessionID);
+      return true;
+    };
+    child.on("error", forget);
     child.on("close", async () => {
-      if (children.get(sessionID) === child) children.delete(sessionID);
-      if (closed || !text.trim()) return;
+      const isCurrent = forget();
+      if (!isCurrent || closed || !text.trim()) return;
       try {
         await wake(sessionID, text.trim());
       } catch (error) {
@@ -143,9 +158,9 @@ const RESUMED_SESSIONS = 20;
 async function resumeWaits(ctx, waits) {
   try {
     const directory = ctx.location.directory;
-    const page = await ctx.session.list({ directory, limit: RESUMED_SESSIONS });
+    const page = await ctx.session.list({ directory, parentID: null, archived: false, limit: RESUMED_SESSIONS });
     for (const session of page.data) {
-      if (!session.parentID && session.location?.directory === directory) waits.start(session.id);
+      if (!session.parentID && session.location?.directory === directory) waits.start(session.id, true);
     }
   } catch (error) {
     console.error(`[inband] no waits: ${error?.message ?? error}`);

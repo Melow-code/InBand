@@ -359,6 +359,8 @@ pub enum WakeWait {
     Timeout,
     /// Another wait of the same mailbox started.
     Replaced,
+    /// The session has a wait, and a resumed one replaces none.
+    Busy,
     /// The session is in no team: no mail can come.
     Solo,
 }
@@ -1442,6 +1444,9 @@ impl Bridge {
     /// unread wakes nobody again after [`Bridge::wake_delivered`]. It does not come while the
     /// session waits with `wait_for_messages`, or reads its mail within `settle_seconds`.
     ///
+    /// A new wait replaces the one of the mailbox, except a `resumed` one, of a client that only
+    /// started.
+    ///
     /// # Errors
     ///
     /// Returns an error when the name is not valid, the caller cannot act for the mailbox, or the
@@ -1452,13 +1457,20 @@ impl Bridge {
         mailbox_raw: &str,
         timeout_seconds: u64,
         settle_seconds: u64,
+        resumed: bool,
     ) -> Result<WakeWait, BridgeError> {
         let mailbox = self.acting_mailbox(caller, mailbox_raw, "mailbox")?;
         if self.role_of(&mailbox)? == Role::Solo {
             return Ok(WakeWait::Solo);
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        lock(&self.wakers).insert(mailbox.clone(), id);
+        {
+            let mut wakers = lock(&self.wakers);
+            if resumed && wakers.contains_key(&mailbox) {
+                return Ok(WakeWait::Busy);
+            }
+            wakers.insert(mailbox.clone(), id);
+        }
         let _guard = WakerGuard {
             bridge: self,
             mailbox: mailbox.clone(),

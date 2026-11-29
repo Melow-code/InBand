@@ -272,6 +272,7 @@ struct WakeQuery {
     mailbox: String,
     timeout: Option<u64>,
     settle: Option<u64>,
+    resumed: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -307,7 +308,13 @@ async fn wake(
     let timeout = query.timeout.unwrap_or(DEFAULT_SUBSCRIBE_SECONDS);
     let waited = state
         .bridge
-        .wait_for_wake(&caller, &query.mailbox, timeout, query.settle.unwrap_or(0))
+        .wait_for_wake(
+            &caller,
+            &query.mailbox,
+            timeout,
+            query.settle.unwrap_or(0),
+            query.resumed.unwrap_or(false),
+        )
         .await;
     match waited {
         Ok(WakeWait::Wake { unread, last }) => {
@@ -315,6 +322,7 @@ async fn wake(
         }
         Ok(WakeWait::Timeout) => Json(json!({ "state": "timeout" })).into_response(),
         Ok(WakeWait::Replaced) => Json(json!({ "state": "replaced" })).into_response(),
+        Ok(WakeWait::Busy) => Json(json!({ "state": "busy" })).into_response(),
         Ok(WakeWait::Solo) => Json(json!({ "state": "solo" })).into_response(),
         Err(failure) => bridge_error(&failure),
     }

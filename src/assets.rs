@@ -52,7 +52,7 @@ const PUBLISHED: [&str; 12] = [
     "8735beed385a819e8c9328945121996d9f12c5b0a7948ae49f8ec8f4623418ee",
     "19057ef84f479e83a2a508e5582ef7939fa002c7f84997a3985e9df8b94bb5ed",
     // 2.2.2.
-    "3b9e2e5a7cfa50bdf4459a0681ffab8e4174fecdceee1aec588e2167e45e61b5",
+    "3e62fb76d66dd1b9a969c6a97c326acd8e860eb395dd78425add406304eeba24",
 ];
 /// The lines that only the plugin has, one for each version that the installer wrote.
 const PLUGIN_MARKS: [&str; 4] = [

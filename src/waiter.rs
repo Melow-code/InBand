@@ -35,14 +35,18 @@ pub const CHANNEL_SETTLE_SECONDS: u64 = 60;
 
 /// Waits until the session must read its mail, and returns the text for it. Returns `None` when the
 /// session ends (`is_alive`), is in no team, has a newer wait, or when the daemon refuses it.
+/// A `resumed` wait replaces no other: it waits until the session has none.
 pub async fn wait(
     client: &Client,
     mailbox: &str,
     session: &str,
     settle_seconds: u64,
+    resumed: bool,
     is_alive: impl Fn() -> bool,
 ) -> Option<String> {
-    let path = format!("/wake?mailbox={mailbox}&timeout={POLL_SECONDS}&settle={settle_seconds}");
+    let path = format!(
+        "/wake?mailbox={mailbox}&timeout={POLL_SECONDS}&settle={settle_seconds}&resumed={resumed}"
+    );
     let poll = async {
         loop {
             let reply = client
@@ -88,6 +92,8 @@ pub async fn wait(
                     ));
                 }
                 Some("timeout") => {}
+                // It stays in reserve: the other client can close first.
+                Some("busy" | "replaced") if resumed => tokio::time::sleep(RETRY).await,
                 _ => return None,
             }
         }
