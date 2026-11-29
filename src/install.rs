@@ -1062,7 +1062,7 @@ fn write_managed(
         changed |= written == Written::Changed;
         if written != Written::Kept {
             let stem = file.path.file_stem().unwrap_or_default().to_string_lossy();
-            installed.push(if stem == "inband" {
+            installed.push(if stem == "inband" || stem == "index" {
                 "the plugin".to_owned()
             } else {
                 format!("/{stem}")

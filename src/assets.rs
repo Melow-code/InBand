@@ -23,7 +23,11 @@ const OPENCODE_COMMANDS: [&str; 3] = [
     include_str!("../assets/opencode/command/join.md"),
     include_str!("../assets/opencode/command/solo.md"),
 ];
+/// The plugin of `OpenCode` 1.
 const OPENCODE_PLUGIN: &str = include_str!("../assets/opencode/inband.js");
+/// The plugin of `OpenCode` 2. It is in a directory, which `OpenCode` 1 does not load: some versions
+/// of it stop at a plugin of the other kind.
+const OPENCODE_2_PLUGIN: &str = include_str!("../assets/opencode/inband2.js");
 /// The prompt of the `OpenCode` commands up to 2.1.0.
 const OLD_OPENCODE_PROMPT: &str =
     "The InBand plugin runs this command. Its result replaces this text. $ARGUMENTS";
@@ -31,7 +35,8 @@ const OLD_OPENCODE_PROMPT: &str =
 const PLUGIN_BIN_LINE: &str = "process.env.INBAND_BIN || \"inband\"";
 
 /// The lines that only the plugin has, one for each version that the installer wrote.
-const PLUGIN_MARKS: [&str; 3] = [
+const PLUGIN_MARKS: [&str; 4] = [
+    " * @file The InBand plugin for OpenCode 2.",
     " * @file The InBand plugin for OpenCode.",
     " * @brief The InBand plugin for OpenCode.",
     "// InBand for OpenCode.",
@@ -161,7 +166,11 @@ impl ClientDirs {
         );
         files.push(ManagedFile {
             path: self.opencode().join("plugin/inband.js"),
-            text: opencode_plugin(&self.binary),
+            text: opencode_plugin(OPENCODE_PLUGIN, &self.binary),
+        });
+        files.push(ManagedFile {
+            path: self.opencode().join("plugins/inband/index.js"),
+            text: opencode_plugin(OPENCODE_2_PLUGIN, &self.binary),
         });
         files
     }
@@ -207,14 +216,13 @@ impl ManagedFile {
     }
 }
 
-/// Returns the `OpenCode` plugin, with the path of `binary` in it.
-#[must_use]
-pub fn opencode_plugin(binary: &Path) -> String {
+/// Returns an `OpenCode` plugin, with the path of `binary` in it.
+fn opencode_plugin(plugin: &str, binary: &Path) -> String {
     let baked = format!(
         "process.env.INBAND_BIN || {}",
         Value::String(binary.display().to_string())
     );
-    OPENCODE_PLUGIN.replace(PLUGIN_BIN_LINE, &baked)
+    plugin.replace(PLUGIN_BIN_LINE, &baked)
 }
 
 /// Returns the warning for files that an agent or a person changed, or `None` when there is none.
@@ -282,9 +290,12 @@ mod tests {
 
     #[test]
     fn the_plugin_runs_the_installed_binary() {
-        let plugin = opencode_plugin(Path::new("/home/u/.local/bin/inband"));
-        assert!(plugin.contains("process.env.INBAND_BIN || \"/home/u/.local/bin/inband\""));
-        assert!(!plugin.contains(PLUGIN_BIN_LINE));
+        for plugin in [OPENCODE_PLUGIN, OPENCODE_2_PLUGIN] {
+            assert!(is_written_by_inband(plugin));
+            let plugin = opencode_plugin(plugin, Path::new("/home/u/.local/bin/inband"));
+            assert!(plugin.contains("process.env.INBAND_BIN || \"/home/u/.local/bin/inband\""));
+            assert!(!plugin.contains(PLUGIN_BIN_LINE));
+        }
     }
 
     #[test]
