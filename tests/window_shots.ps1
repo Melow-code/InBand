@@ -25,6 +25,19 @@ public static class Native {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr window, StringBuilder text, int size);
   public delegate bool Each(IntPtr window, IntPtr data);
   [DllImport("user32.dll")] public static extern bool EnumWindows(Each each, IntPtr data);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr a, IntPtr b);
+  // The window of a process: winit has other, small ones.
+  public static IntPtr Of(int process) {
+    var found = IntPtr.Zero;
+    EnumWindows(delegate (IntPtr w, IntPtr d) {
+      uint id; GetWindowThreadProcessId(w, out id);
+      var name = new StringBuilder(99); GetWindowText(w, name, 99);
+      if (id == process && IsWindowVisible(w) && name.ToString() == "InBand") { found = w; return false; }
+      return true; }, IntPtr.Zero);
+    return found;
+  }
+  [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint action, uint a, IntPtr b, uint c);
   public static string Consoles() {
     var found = new StringBuilder();
     EnumWindows(delegate (IntPtr w, IntPtr d) {
@@ -37,14 +50,16 @@ public static class Native {
 }
 '@
 [Native]::SetProcessDPIAware() | Out-Null
+# The server has its animations off, and the window honours that: on, as on the PC of a user.
+[Native]::SystemParametersInfo(0x1043, 0, 1, 0) | Out-Null
 "screen: $([System.Windows.Forms.Screen]::PrimaryScreen.Bounds)"
 
 function Wait-Window($process) {
-  for ($i = 0; $i -lt 400; $i++) {
-    $process.Refresh()
+  for ($i = 0; $i -lt 1500; $i++) {
     if ($process.HasExited) { throw "the window ended: $($process.ExitCode)" }
-    if ($process.MainWindowHandle -ne 0) { return $process.MainWindowHandle }
-    Start-Sleep -Milliseconds 25
+    $handle = [Native]::Of($process.Id)
+    if ($handle -ne 0) { return $handle }
+    Start-Sleep -Milliseconds 10
   }
   throw 'no window'
 }
@@ -161,7 +176,7 @@ Start-Sleep -Milliseconds 800
 Remove-Item (Join-Path $env:USERPROFILE '.claude\commands\solo.md')
 [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
 Start-Sleep -Milliseconds 500
-$process.CloseMainWindow() | Out-Null
+[Native]::PostMessage($handle, 0x10, 0, 0) | Out-Null
 if (-not $process.WaitForExit(60000)) { throw 'it does not end' }
 if (-not (Test-Path (Join-Path $env:USERPROFILE '.claude\commands\solo.md'))) { throw 'the install did not go on' }
 
@@ -169,9 +184,9 @@ if (-not (Test-Path (Join-Path $env:USERPROFILE '.claude\commands\solo.md'))) { 
 $entry = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' | Get-ItemProperty | Where-Object DisplayName -eq 'InBand'
 "$($entry.UninstallString) | $($entry.QuietUninstallString)"
 cmd /c "start `"`" $($entry.UninstallString)"
-for ($i = 0; $i -lt 100 -and -not ($window = Get-Process 'InBand-window-*' -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0); $i++) { Start-Sleep -Milliseconds 100 }
+for ($i = 0; $i -lt 100 -and -not ($window = Get-Process 'InBand-window-*' -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 100 }
 if (-not $window) { throw 'no uninstall window' }
-$handle = $window.MainWindowHandle
+$handle = Wait-Window $window
 [Native]::SetForegroundWindow($handle) | Out-Null
 Start-Sleep -Milliseconds 800
 Get-Names $handle

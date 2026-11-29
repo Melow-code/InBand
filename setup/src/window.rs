@@ -107,7 +107,6 @@ pub fn run(installed: Option<PathBuf>, uninstall: bool) -> Result<(), slint::Pla
     });
     window.show()?;
     center(&window);
-    window.invoke_focus_primary();
     slint::run_event_loop_until_quit()?;
     Ok(())
 }
@@ -291,9 +290,6 @@ fn tick(app: &mut App, window: &SetupWindow) {
         Message::Ended(code) => app.model.ended(code),
     }
     show(app, window);
-    if !matches!(app.model.phase, Phase::Running | Phase::Uninstalling) {
-        window.invoke_focus_primary();
-    }
 }
 
 fn plug(plug: Plug) -> ui::Plug {
@@ -357,6 +353,7 @@ fn show(app: &App, window: &SetupWindow) {
     set_model(window, agents);
     window.set_rows(ModelRc::new(VecModel::from(rows)));
     window.set_open(model.is_open());
+    window.set_running(matches!(model.phase, Phase::Running | Phase::Uninstalling));
     window.set_won(model.phase == Phase::Done);
     let links = model.links();
     window.set_link_1_on(!links.is_empty() && model.phase == Phase::Done);

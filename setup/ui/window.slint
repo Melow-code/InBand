@@ -152,6 +152,11 @@ component Line {
     in property <float> home-x;
     in property <int> index;
     in property <bool> open;
+    // The plugs that wait for their turn move a little: the work goes on.
+    in property <bool> running;
+    private property <float> wave: running ? 1 : 0;
+    animate wave { duration: 1500ms; iteration-count: -1; }
+    private property <float> sway: running && !up ? 6 * sin(wave * 360deg + index * 70deg) : 0;
     out property <float> hit: ring > 0 && ring < 1 ? 1 - ring : 0;
     private property <bool> in: agent.plug == Plug.ready || agent.plug == Plug.confirm;
     private property <bool> up: in || agent.plug == Plug.working;
@@ -161,7 +166,7 @@ component Line {
     private property <float> l: Spring.soft(lift);
     private property <float> s: Spring.at(seat);
     private property <float> plug-x: home-x + (index - 1) * (18 - 13 * l - 5 * s);
-    private property <float> plug-y: 440 - 170 * l - 106 * s;
+    private property <float> plug-y: 440 - 170 * l - 106 * s - sway * (1 - lift);
     private property <angle> lean: (index == 0 ? -8deg : index == 1 ? 4deg : 10deg) * (1 - 0.6 * l - 0.4 * s);
     private property <float> bend: index == 1 ? -16 : 16;
     private property <float> opened: open && agent.meet-x != 0 ? 1 : 0;
@@ -213,7 +218,7 @@ component Socket {
     private property <float> push: hit > 0 && hit < 1 ? sin(hit * 180deg) : 0;
     animate hit { delay: 60ms; duration: 320ms; }
     width: 142px;
-    height: 140px;
+    height: 150px;
     accessible-role: image;
     accessible-label: agent.label;
     // The card. It takes the push of the plug.
@@ -396,6 +401,7 @@ export component SetupWindow inherits Window {
     in property <[Agent]> agents;
     // The line is open: the cords go from agent to agent.
     in property <bool> open;
+    in property <bool> running;
     // The end: everything is connected.
     in property <bool> won;
     private property <float> flood: won ? 1 : 0;
@@ -428,10 +434,6 @@ export component SetupWindow inherits Window {
     no-frame: true;
     background: Colors.side;
     default-font-family: "Red Hat Text";
-
-    public function focus-primary() { main-button.take-focus(); }
-
-    forward-focus: main-button;
 
     TouchArea {
         height: 60px;
@@ -493,9 +495,10 @@ export component SetupWindow inherits Window {
         alignment: start;
         spacing: 22px;
         opacity: calm;
-        main-button := Button {
-            visible: primary-text != ""; primary: true; text: primary-text; on-pink: won;
-            clicked => { if (primary-text != "") { root.primary(); } }
+        if primary-text != "": Button {
+            primary: true; text: primary-text; on-pink: won;
+            init => { self.take-focus(); }
+            clicked => { root.primary(); }
         }
         if secondary-text != "": Button { text: secondary-text; on-pink: won; clicked => { root.secondary(); } }
         if details-text != "": Button { text: details-text; on-pink: won; clicked => { root.details(); } }
@@ -510,7 +513,7 @@ export component SetupWindow inherits Window {
             border-width: 14px * (1 - flood); border-color: white; opacity: 1 - flood;
         }
         for agent[i] in agents: Line {
-            x: 0; y: 0; agent: agent; home-x: 96 + 154 * i; index: i; open: open;
+            x: 0; y: 0; agent: agent; home-x: 96 + 154 * i; index: i; open: open; running: running;
         }
         Message { left-x: root.one-left; right-x: root.one-right; meet-y: root.one-y; at: link-1; }
         Message { left-x: 250; right-x: 404; meet-y: root.two-y; at: link-2; }
