@@ -100,13 +100,18 @@ jobs:
           cp target/${{ matrix.target }}/release/inband${{ runner.os == 'Windows' && '.exe' || '' }} dist/
           dist/inband --version
 
-      - name: Sign the Windows binary
+      - name: Build the window of InBand
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: packaging/windows/window.ps1 inband-window.exe
+
+      - name: Sign the Windows binaries
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-        run: packaging/windows/sign.ps1 dist/inband.exe
+        run: packaging/windows/sign.ps1 dist/inband.exe inband-window.exe
 
       - name: Pack
         run: |
@@ -121,14 +126,27 @@ jobs:
         shell: pwsh
         run: packaging/windows/setup_inno.ps1
 
-      # Inno Setup signs the setup and its uninstaller while it builds.
-      - name: Build and sign the Windows installer
+      # Inno Setup signs the engine and its uninstaller while it builds.
+      - name: Build and sign the engine of the Windows setup
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-        run: packaging/windows/build.ps1 dist/inband.exe ${{ needs.version.outputs.version }}
+        run: packaging/windows/build.ps1 dist/inband.exe inband-window.exe ${{ needs.version.outputs.version }}
+
+      - name: Build the Windows setup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: packaging/windows/window.ps1 InBand-Setup.exe InBand-Engine.exe
+
+      - name: Sign the Windows setup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: packaging/windows/sign.ps1 InBand-Setup.exe
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

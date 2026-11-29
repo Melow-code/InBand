@@ -1,10 +1,14 @@
-; The Windows installer of InBand: for the current user, without administrator rights.
+﻿; The Windows installer of InBand: for the current user, without administrator rights. It is inside
+; InBand-Setup.exe (see setup/), which runs it without its pages. The pages are for a PC that cannot
+; show the window of InBand-Setup.exe.
 ;
-; iscc /DAppVersion=2.1.0 /DBinary=C:\path\inband.exe /O<output directory> inband.iss
+; iscc /DAppVersion=2.1.0 /DBinary=C:\path\inband.exe /DWindow=C:\path\inband-window.exe
+;   /O<output directory> inband.iss
 ; With /DSign, it also needs /Sinband=<sign command>, and the uninstaller is signed too.
 ;
 ; Silent use: InBand-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ;             unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/PURGE=1]
+; /EVENTS=<file> writes the state of each agent there, see `inband install --events`.
 ; /PURGE=1 also removes the data (tokens, configuration, mail). Exit code 10 of the setup: the
 ; files are installed, but `inband install` failed.
 
@@ -13,6 +17,9 @@
 #endif
 #ifndef Binary
   #error Binary is not set
+#endif
+#ifndef Window
+  #error Window is not set
 #endif
 ; The numeric part of the version: the file properties of Windows take no "-rc1".
 #if Pos("-", AppVersion) > 0
@@ -37,11 +44,14 @@ DefaultDirName={localappdata}\Programs\inband
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 UninstallDisplayName=InBand
-UninstallDisplayIcon={app}\inband.exe
-OutputBaseFilename=InBand-Setup
+UninstallDisplayIcon={app}\inband-window.exe
+OutputBaseFilename=InBand-Engine
+SetupIconFile=inband.ico
+; The language of Windows, else a question.
+ShowLanguageDialog=auto
 Compression=lzma2
 SolidCompression=yes
-WizardStyle=modern
+WizardStyle=modern dynamic
 ChangesEnvironment=yes
 ; The running daemon and shims keep the old binary (see KeepOldBinary).
 CloseApplications=no
@@ -51,7 +61,39 @@ SignTool=inband
 SignedUninstaller=yes
 #endif
 
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "french"; MessagesFile: "compiler:Languages\French.isl"
+
+[Messages]
+english.ReadyLabel1=InBand connects Claude Code, Codex and OpenCode on this PC.
+french.ReadyLabel1=InBand relie Claude Code, Codex et OpenCode sur ce PC.
+english.FinishedLabelNoIcons=Your agents are connected. Close those that are open, then open them again. Codex asks you to accept InBand.
+french.FinishedLabelNoIcons=Vos agents sont branchés. Fermez ceux qui sont ouverts, puis rouvrez-les. Codex vous demande d’accepter InBand.
+english.FinishedLabel=Your agents are connected. Close those that are open, then open them again. Codex asks you to accept InBand.
+french.FinishedLabel=Vos agents sont branchés. Fermez ceux qui sont ouverts, puis rouvrez-les. Codex vous demande d’accepter InBand.
+
+[CustomMessages]
+english.CloseAgents=Close Claude Code, Codex and OpenCode, then try again.
+french.CloseAgents=Fermez Claude Code, Codex et OpenCode, puis réessayez.
+english.NotConnected=An agent could not be connected. Run this setup again.
+french.NotConnected=Un agent n’a pas pu être branché. Relancez cette installation.
+english.KeepData=Your messages and your settings stay on this PC, unless you check the box.
+french.KeepData=Vos messages et vos réglages restent sur ce PC, sauf si vous cochez la case.
+english.RemoveData=Also delete my InBand messages and settings
+french.RemoveData=Supprimer aussi mes messages et mes réglages InBand
+english.Uninstall=Uninstall
+french.Uninstall=Désinstaller
+english.Cancel=Cancel
+french.Cancel=Annuler
+english.StillInUse=InBand is still in use. Close Claude Code, Codex and OpenCode, then try again.
+french.StillInUse=InBand est encore utilisé. Fermez Claude Code, Codex et OpenCode, puis réessayez.
+
+[Icons]
+Name: "{userprograms}\InBand"; Filename: "{app}\inband-window.exe"
+
 [Files]
+Source: "{#Window}"; DestDir: "{app}"; DestName: "inband-window.exe"; Flags: ignoreversion
 Source: "{#Binary}"; DestDir: "{app}"; DestName: "inband.exe"; Flags: ignoreversion; BeforeInstall: KeepOldBinary
 
 [UninstallDelete]
@@ -64,7 +106,6 @@ const
 
 var
   InstallFailed: Boolean;
-  ReportPage: TOutputMsgMemoWizardPage;
 
 function Binary: String;
 begin
@@ -232,8 +273,7 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   if FileExists(Binary) and not Removed(OldBinary) then
-    Result := 'A previous version of InBand still runs. Close your agents (Claude Code, Codex, ' +
-      'OpenCode), then run this setup again.';
+    Result := CustomMessage('CloseAgents');
 end;
 
 { Windows does not overwrite a program that runs, but it can rename it. }
@@ -254,33 +294,35 @@ begin
   end;
 end;
 
-procedure InitializeWizard;
+{ The list of applications opens the window, and not the uninstaller without one. The silent
+  uninstall (QuietUninstallString) stays as it is. }
+procedure UseWindowForUninstall;
 begin
-  ReportPage := CreateOutputMsgMemoPage(wpInstalling, 'InBand is connected to your agents',
-    'What the installation did, and what you still have to do.', '', '');
+  RegWriteStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' +
+    '{7C2E4B0A-93D5-4F0E-8E57-1B6A2D9C4F31}_is1', 'UninstallString',
+    '"' + ExpandConstant('{app}\inband-window.exe') + '" --uninstall');
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  Report: String;
-  OnPath: Boolean;
+  Report, Events: String;
 begin
   if CurStep <> ssPostInstall then
     Exit;
-  OnPath := AddToPath;
-  InstallFailed := not RunInband('install --binary "' + Binary + '"', Report);
-  if not OnPath then
-    Report := Report + #13#10 + 'Your Path did not change. Add this directory to it: ' +
-      ExpandConstant('{app}') + #13#10;
-  ReportPage.RichEditViewer.Text := Report;
-  if InstallFailed then
-  begin
-    ReportPage.Caption := 'InBand is not completely installed';
-    ReportPage.Description := 'A step failed. Correct the cause, then run: inband install --binary "' +
-      Binary + '"';
-  end;
+  AddToPath;
+  UseWindowForUninstall;
+  Events := ExpandConstant('{param:EVENTS|}');
+  if Events <> '' then
+    Events := ' --events "' + Events + '"';
+  InstallFailed := not RunInband('install --binary "' + Binary + '"' + Events, Report);
   { The daemon now runs the new binary. An agent that runs keeps the old one until its end. }
   DeleteFile(OldBinary);
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and InstallFailed then
+    WizardForm.FinishedLabel.Caption := CustomMessage('NotConnected');
 end;
 
 function GetCustomSetupExitCode: Integer;
@@ -300,33 +342,32 @@ var
 begin
   Form := CreateCustomForm(ScaleX(420), ScaleY(150), False, False);
   try
-    Form.Caption := 'Uninstall InBand';
+    Form.Caption := 'InBand';
 
     Text := TNewStaticText.Create(Form);
     Text.Parent := Form;
     Text.SetBounds(ScaleX(16), ScaleY(16), Form.ClientWidth - ScaleX(32), ScaleY(40));
     Text.AutoSize := False;
     Text.WordWrap := True;
-    Text.Caption := 'Close your agents (Claude Code, Codex, OpenCode) first. Your data stays on ' +
-      'this computer unless you check the box.';
+    Text.Caption := CustomMessage('KeepData');
 
     Check := TNewCheckBox.Create(Form);
     Check.Parent := Form;
     Check.SetBounds(ScaleX(16), ScaleY(66), Form.ClientWidth - ScaleX(32), ScaleY(20));
-    Check.Caption := 'Also remove my data (tokens, configuration, mail, logs)';
+    Check.Caption := CustomMessage('RemoveData');
     Check.Checked := False;
 
     OK := TNewButton.Create(Form);
     OK.Parent := Form;
     OK.SetBounds(Form.ClientWidth - ScaleX(16 + 90 + 8 + 90), ScaleY(110), ScaleX(90), ScaleY(25));
-    OK.Caption := 'Uninstall';
+    OK.Caption := CustomMessage('Uninstall');
     OK.ModalResult := mrOk;
     OK.Default := True;
 
     Cancel := TNewButton.Create(Form);
     Cancel.Parent := Form;
     Cancel.SetBounds(Form.ClientWidth - ScaleX(16 + 90), ScaleY(110), ScaleX(90), ScaleY(25));
-    Cancel.Caption := 'Cancel';
+    Cancel.Caption := CustomMessage('Cancel');
     Cancel.ModalResult := mrCancel;
     Cancel.Cancel := True;
 
@@ -351,11 +392,10 @@ begin
       { The binary is the last to go: another try needs it. }
       if Removed(OldBinary) and Removed(Binary) then
         Exit;
-      Report := 'InBand is in use. Close your agents (Claude Code, Codex, OpenCode).';
-      Log(Report);
+      Log('InBand is in use');
     end;
-    if SuppressibleMsgBox('InBand is not removed yet.' + #13#10#13#10 + Report, mbError,
-      MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then
+    if SuppressibleMsgBox(CustomMessage('StillInUse'), mbError, MB_RETRYCANCEL,
+      IDCANCEL) <> IDRETRY then
       Abort;
   end;
 end;

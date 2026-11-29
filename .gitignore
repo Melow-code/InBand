@@ -11,3 +11,4 @@ tokens.env
 
 # Build output.
 /target/
+/setup/target/

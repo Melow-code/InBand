@@ -1,0 +1,387 @@
+//! The window: shows the [`Model`], and runs the [`engine`].
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use slint::winit_030::WinitWindowAccessor as _;
+use slint::{ComponentHandle as _, ModelRc, SharedString, VecModel};
+
+use crate::engine::{self, Logs, Message};
+use crate::model::{Model, Phase, Plug};
+use crate::texts::{self, Language};
+
+#[allow(clippy::all, clippy::pedantic, reason = "Slint writes this code")]
+mod ui {
+    slint::include_modules!();
+}
+use ui::Row;
+pub use ui::SetupWindow;
+
+const TICK: Duration = Duration::from_millis(30);
+/// The shortest time between two steps that the window shows: a plug needs it to move. With three
+/// agents, the steps take under 4 s together, whatever the speed of the install.
+const STEP: Duration = Duration::from_millis(420);
+/// The horizontal places of the sockets, and how low the cord between two neighbours hangs.
+const SOCKETS: [f32; 3] = [96.0, 250.0, 404.0];
+const LOW: [f32; 2] = [440.0, 400.0];
+const LONG: f32 = 470.0;
+
+struct App {
+    model: Model,
+    language: Language,
+    installed: Option<PathBuf>,
+    logs: Logs,
+    worker: Option<Receiver<Message>>,
+    /// What came from the worker and is not shown yet.
+    queue: VecDeque<Message>,
+    last_step: Instant,
+    after_language: Phase,
+    /// The window was closed: the install ends without it.
+    hidden: bool,
+}
+
+/// Opens the window, and returns when it is closed. `installed` is the directory of InBand, in the
+/// window of an installed InBand.
+///
+/// # Errors
+///
+/// Returns an error when this PC cannot show the window.
+pub fn run(installed: Option<PathBuf>, uninstall: bool) -> Result<(), slint::PlatformError> {
+    slint::BackendSelector::new()
+        .backend_name("winit".to_owned())
+        .renderer_name("software".to_owned())
+        .select()?;
+    let window = SetupWindow::new()?;
+    let mut model = Model::new(installed.is_none());
+    let system = system_language();
+    if uninstall {
+        model.set_found(&engine::found());
+        for agent in &mut model.agents {
+            if agent.is_here() {
+                agent.plug = Plug::Ready;
+            }
+        }
+    } else {
+        model.set_found(&engine::found());
+    }
+    let first = if uninstall {
+        Phase::UninstallAsk
+    } else {
+        Phase::Start
+    };
+    model.phase = if system.is_some() {
+        first
+    } else {
+        Phase::Language
+    };
+    let app = Rc::new(RefCell::new(App {
+        model,
+        language: system.unwrap_or(Language::English),
+        installed,
+        logs: Logs::new(),
+        worker: None,
+        queue: VecDeque::new(),
+        last_step: Instant::now(),
+        after_language: first,
+        hidden: false,
+    }));
+    #[cfg(feature = "preview")]
+    crate::preview::apply(&mut app.borrow_mut().model, &window);
+    #[cfg(feature = "preview")]
+    if let Some(language) = crate::preview::language() {
+        app.borrow_mut().language = language;
+    }
+    show(&app.borrow(), &window);
+    connect(&app, &window);
+
+    let timer = slint::Timer::default();
+    let (shown, weak) = (Rc::clone(&app), window.as_weak());
+    timer.start(slint::TimerMode::Repeated, TICK, move || {
+        if let Some(window) = weak.upgrade() {
+            tick(&mut shown.borrow_mut(), &window);
+        }
+    });
+    window.show()?;
+    center(&window);
+    window.invoke_focus_primary();
+    slint::run_event_loop_until_quit()?;
+    Ok(())
+}
+
+/// The language of Windows, when the window has it.
+fn system_language() -> Option<Language> {
+    sys_locale::get_locale().and_then(|name| Language::of(&name))
+}
+
+/// Puts the window in the middle of the screen.
+fn center(window: &SetupWindow) {
+    window.window().with_winit_window(|winit| {
+        if let Some(monitor) = winit.current_monitor() {
+            let (screen, own) = (monitor.size(), winit.outer_size());
+            let middle =
+                |screen: u32, own: u32| i32::try_from(screen.saturating_sub(own) / 2).unwrap_or(0);
+            let origin = monitor.position();
+            winit.set_outer_position(slint::winit_030::winit::dpi::PhysicalPosition::new(
+                origin.x + middle(screen.width, own.width),
+                origin.y + middle(screen.height, own.height),
+            ));
+        }
+    });
+}
+
+fn connect(app: &Rc<RefCell<App>>, window: &SetupWindow) {
+    let (shown, weak) = (Rc::clone(app), window.as_weak());
+    window.on_primary(move || {
+        if let Some(window) = weak.upgrade() {
+            primary(&mut shown.borrow_mut(), &window);
+        }
+    });
+    let (shown, weak) = (Rc::clone(app), window.as_weak());
+    window.on_secondary(move || {
+        if let Some(window) = weak.upgrade() {
+            secondary(&mut shown.borrow_mut(), &window);
+        }
+    });
+    let shown = Rc::clone(app);
+    window.on_details(move || engine::open_details(&shown.borrow().logs));
+    let weak = window.as_weak();
+    window.on_minimize(move || {
+        if let Some(window) = weak.upgrade() {
+            window.window().set_minimized(true);
+        }
+    });
+    let weak = window.as_weak();
+    window.on_drag(move || {
+        if let Some(window) = weak.upgrade() {
+            // Without it the window only stays in its place.
+            window
+                .window()
+                .with_winit_window(slint::winit_030::winit::window::Window::drag_window);
+        }
+    });
+    let (shown, weak) = (Rc::clone(app), window.as_weak());
+    window.on_close_window(move || {
+        if let Some(window) = weak.upgrade() {
+            close(&mut shown.borrow_mut(), &window);
+        }
+    });
+    let (shown, weak) = (Rc::clone(app), window.as_weak());
+    window.window().on_close_requested(move || {
+        if let Some(window) = weak.upgrade() {
+            close(&mut shown.borrow_mut(), &window);
+        }
+        slint::CloseRequestResponse::HideWindow
+    });
+}
+
+/// Closes the window. An install that runs goes on to its end: half an install would be worse.
+fn close(app: &mut App, window: &SetupWindow) {
+    if app.worker.is_none() {
+        // The event loop always runs here.
+        let _ = slint::quit_event_loop();
+        return;
+    }
+    app.hidden = true;
+    let _ = window.hide();
+}
+
+fn primary(app: &mut App, window: &SetupWindow) {
+    match app.model.phase {
+        Phase::Language => {
+            app.language = Language::French;
+            app.model.phase = app.after_language;
+        }
+        Phase::Start if !app.model.agents.iter().any(crate::model::Agent::is_here) => {
+            app.model.set_found(&engine::found());
+        }
+        Phase::Start | Phase::Failed(_) => start_install(app),
+        Phase::UninstallAsk | Phase::UninstallFailed => start_uninstall(app, window.get_checked()),
+        Phase::Done | Phase::Uninstalled => close(app, window),
+        Phase::Running | Phase::Uninstalling => {}
+    }
+    show(app, window);
+}
+
+fn secondary(app: &mut App, window: &SetupWindow) {
+    match app.model.phase {
+        Phase::Language => {
+            app.language = Language::English;
+            app.model.phase = app.after_language;
+        }
+        Phase::Start if app.installed.is_some() && app.model.installed => {
+            for agent in &mut app.model.agents {
+                if agent.is_here() {
+                    agent.plug = Plug::Ready;
+                }
+            }
+            app.model.phase = Phase::UninstallAsk;
+        }
+        _ => close(app, window),
+    }
+    show(app, window);
+}
+
+fn start_install(app: &mut App) {
+    if app.worker.is_some() {
+        return;
+    }
+    app.model.start();
+    app.last_step = Instant::now();
+    app.worker = Some(engine::install(
+        app.language,
+        app.installed.clone(),
+        &app.logs,
+    ));
+}
+
+fn start_uninstall(app: &mut App, purge: bool) {
+    let Some(installed) = app.installed.clone().filter(|_| app.worker.is_none()) else {
+        return;
+    };
+    app.model.unplug();
+    app.last_step = Instant::now();
+    app.worker = Some(engine::uninstall(&installed, purge, &app.logs));
+}
+
+/// Takes what the worker sent, and shows one step of it at a time.
+fn tick(app: &mut App, window: &SetupWindow) {
+    if let Some(worker) = &app.worker {
+        loop {
+            match worker.try_recv() {
+                Ok(message) => app.queue.push_back(message),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    app.worker = None;
+                    break;
+                }
+            }
+        }
+    }
+    if app.hidden {
+        if app.worker.is_none() {
+            let _ = slint::quit_event_loop();
+        }
+        return;
+    }
+    if app.last_step.elapsed() < STEP {
+        return;
+    }
+    let Some(message) = app.queue.pop_front() else {
+        return;
+    };
+    app.last_step = Instant::now();
+    match message {
+        Message::Event(event) => app.model.event(&event),
+        Message::Ended(code) if app.model.phase == Phase::Uninstalling => {
+            app.model.phase = if code == Some(0) {
+                Phase::Uninstalled
+            } else {
+                Phase::UninstallFailed
+            };
+        }
+        Message::Ended(code) => app.model.ended(code),
+    }
+    show(app, window);
+    if !matches!(app.model.phase, Phase::Running | Phase::Uninstalling) {
+        window.invoke_focus_primary();
+    }
+}
+
+fn plug(plug: Plug) -> ui::Plug {
+    use ui::Plug as Shown;
+    match plug {
+        Plug::Absent => Shown::Absent,
+        Plug::Rest => Shown::Rest,
+        Plug::Working => Shown::Working,
+        Plug::Ready => Shown::Ready,
+        Plug::Confirm => Shown::Confirm,
+        Plug::Failed => Shown::Failed,
+    }
+}
+
+/// Where the cords meet: for each agent the place of its first cord, and of its second.
+fn meetings(model: &Model) -> [[(f32, f32); 2]; 3] {
+    let mut places = [[(0.0, 0.0); 2]; 3];
+    let mut count = [0; 3];
+    for (index, (left, right)) in model.links().into_iter().enumerate() {
+        let low = if right - left > 1 {
+            LONG
+        } else {
+            LOW[index.min(1)]
+        };
+        let meet = (f32::midpoint(SOCKETS[left], SOCKETS[right]), low);
+        for agent in [left, right] {
+            places[agent][count[agent]] = meet;
+            count[agent] += 1;
+        }
+    }
+    places
+}
+
+/// Shows the model.
+fn show(app: &App, window: &SetupWindow) {
+    let (model, language) = (&app.model, app.language);
+    let text = texts::texts(language, model);
+    let meetings = meetings(model);
+    let agents: Vec<ui::Agent> = model
+        .agents
+        .iter()
+        .zip(meetings)
+        .map(|(agent, [first, second])| ui::Agent {
+            name: agent.name.into(),
+            plug: plug(agent.plug),
+            label: texts::label(language, agent).into(),
+            meet_x: first.0,
+            meet_y: first.1,
+            other_x: second.0,
+            other_y: second.1,
+        })
+        .collect();
+    let rows: Vec<Row> = text
+        .rows
+        .iter()
+        .map(|(title, text)| Row {
+            title: title.into(),
+            text: text.into(),
+        })
+        .collect();
+    set_model(window, agents);
+    window.set_rows(ModelRc::new(VecModel::from(rows)));
+    window.set_open(model.is_open());
+    let links = model.links();
+    window.set_link_1_on(!links.is_empty() && model.phase == Phase::Done);
+    window.set_link_2_on(links.len() > 1 && model.phase == Phase::Done);
+    if let Some((left, right)) = links.first() {
+        window.set_one_left(SOCKETS[*left]);
+        window.set_one_right(SOCKETS[*right]);
+        window.set_one_y(if right - left > 1 { LONG } else { LOW[0] });
+    }
+    window.set_two_y(LOW[1]);
+    let (minimize, close) = texts::window_buttons(language);
+    let set = |text: String| SharedString::from(text);
+    window.set_minimize_text(set(minimize));
+    window.set_close_text(set(close));
+    window.set_title_text(set(text.title));
+    window.set_body_text(set(text.body));
+    window.set_primary_text(set(text.primary));
+    window.set_secondary_text(set(text.secondary));
+    window.set_check_text(set(text.check));
+    window.set_details_text(set(text.details));
+}
+
+/// Changes the rows of the model in place: a new model would start the plugs at their end.
+fn set_model(window: &SetupWindow, agents: Vec<ui::Agent>) {
+    use slint::Model as _;
+    let current = window.get_agents();
+    if current.row_count() == agents.len() {
+        for (index, agent) in agents.into_iter().enumerate() {
+            current.set_row_data(index, agent);
+        }
+    } else {
+        window.set_agents(ModelRc::new(VecModel::from(agents)));
+    }
+}

@@ -30,7 +30,8 @@ function Test-Hook($profileDir, $old) {
     [Environment]::SetEnvironmentVariable($name, $variables[$name])
   }
   try {
-    & $Binary install --no-service --binary (Join-Path $profileDir 'inband.exe') | Out-Null
+    $installed = & $Binary install --no-service --binary (Join-Path $profileDir 'inband.exe') 2>&1
+    if ($LASTEXITCODE -ne 0) { $installed | Out-Host; throw 'the install failed' }
     $settings = Join-Path $profileDir '.claude\settings.json'
     if ($old) {
       $command = '"' + (Join-Path $profileDir 'inband.exe').Replace('\', '/') + '" hook claude'
@@ -53,7 +54,8 @@ function Assert-Hook($name, $dir, $expected, $old = $false) {
   $ran = Test-Hook $dir $old
   "$name`: the hook ran: $ran"
   if ($ran -ne $expected) {
-    Get-Content (Join-Path $work 'debug.txt') -ErrorAction SilentlyContinue | Select-String -Pattern 'hook' | Select-Object -First 30 | Out-Host
+    Get-Content (Join-Path $dir '.claude\settings.json') | Out-Host
+    Get-Content (Join-Path $work 'debug.txt') -ErrorAction SilentlyContinue | Select-String -Pattern 'SessionStart|settings|trust|bash|shell' | Select-Object -First 40 | Out-String -Width 300 | Out-Host
     throw "FAILED: $name"
   }
 }

@@ -1,0 +1,425 @@
+// The window of the setup: a switchboard, where each agent is plugged in as the install connects it.
+// The states come from the program; every animation stops when Windows has its animations off.
+import "../fonts/RedHatDisplay.ttf";
+import "../fonts/RedHatText.ttf";
+import { Palette } from "std-widgets.slint";
+
+// The colors, in the light and the dark theme of Windows.
+global Colors {
+    in property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <color> side: dark ? #0f1a1d : #ffffff;
+    out property <color> panel: dark ? #1c2d32 : #d5dee0;
+    out property <color> ink: dark ? #e6f0f1 : #12262b;
+    out property <color> soft: dark ? #a4b9be : #4a6168;
+    out property <color> ring: dark ? #38515a : #f4f8f8;
+    out property <color> hole: dark ? #081013 : #12262b;
+    out property <color> metal: dark ? #78929a : #8fa3a8;
+    out property <color> pink: #db2777;
+    out property <color> button-text: dark ? #0f1a1d : #ffffff;
+}
+
+export enum Plug { absent, rest, working, ready, confirm, failed }
+
+export struct Agent {
+    name: string,
+    plug: Plug,
+    // For the screen reader.
+    label: string,
+    // Where its cords meet the ones of its neighbours, when the line is open. 0: no cord.
+    meet-x: float,
+    meet-y: float,
+    other-x: float,
+    other-y: float,
+}
+
+export struct Row { title: string, text: string }
+
+component Cord inherits Path {
+    in property <float> from-x;
+    in property <float> from-y;
+    in property <float> home-x;
+    in property <float> meet-x;
+    in property <float> meet-y;
+    in property <float> bend;
+    // 0: the cord hangs to the floor. 1: it goes to the other agent.
+    in property <float> open;
+    private property <float> drop: 600 - from-y;
+    // Slint fits the view box in the size without the stroke: this keeps its scale at 1.
+    x: -self.stroke-width / 2;
+    y: -self.stroke-width / 2;
+    width: 500px + self.stroke-width;
+    height: 540px + self.stroke-width;
+    viewbox-width: 500;
+    viewbox-height: 540;
+    stroke: Colors.pink;
+    stroke-width: 11px;
+    stroke-line-cap: round;
+    MoveTo { x: from-x; y: from-y; }
+    CubicTo {
+        x: (1 - open) * home-x + open * meet-x;
+        y: (1 - open) * 600 + open * meet-y;
+        control-1-x: (1 - open) * (from-x - bend) + open * from-x;
+        control-1-y: (1 - open) * (from-y + drop * 0.4) + open * (from-y + (meet-y - from-y) * 0.75);
+        control-2-x: (1 - open) * (home-x + bend) + open * (meet-x - (meet-x - home-x) * 0.55);
+        control-2-y: (1 - open) * (from-y + drop * 0.75) + open * meet-y;
+    }
+}
+
+// A straight stroke from the plug, in the axes of the plug: along it and across it.
+component PlugStroke inherits Path {
+    in property <float> x0;
+    in property <float> y0;
+    in property <angle> lean;
+    in property <float> a0;
+    in property <float> a1;
+    in property <float> c0;
+    in property <float> c1;
+    // Slint fits the view box in the size without the stroke: this keeps its scale at 1.
+    x: -self.stroke-width / 2;
+    y: -self.stroke-width / 2;
+    width: 500px + self.stroke-width;
+    height: 540px + self.stroke-width;
+    viewbox-width: 500;
+    viewbox-height: 540;
+    MoveTo { x: x0 + c0 * cos(lean) - a0 * sin(lean); y: y0 + c0 * sin(lean) + a0 * cos(lean); }
+    LineTo { x: x0 + c1 * cos(lean) - a1 * sin(lean); y: y0 + c1 * sin(lean) + a1 * cos(lean); }
+}
+
+component PlugBody inherits Path {
+    in property <float> x0;
+    in property <float> y0;
+    in property <angle> lean;
+    // The corners are the width of the stroke: the body is 28 wide and 46 high.
+    private property <float> s: sin(lean);
+    private property <float> k: cos(lean);
+    // Slint fits the view box in the size without the stroke: this keeps its scale at 1.
+    x: -self.stroke-width / 2;
+    y: -self.stroke-width / 2;
+    width: 500px + self.stroke-width;
+    height: 540px + self.stroke-width;
+    viewbox-width: 500;
+    viewbox-height: 540;
+    fill: Colors.ink;
+    stroke: Colors.ink;
+    stroke-width: 14px;
+    stroke-line-join: round;
+    MoveTo { x: x0 - 7 * k + 27 * s; y: y0 - 7 * s - 27 * k; }
+    LineTo { x: x0 + 7 * k + 27 * s; y: y0 + 7 * s - 27 * k; }
+    LineTo { x: x0 + 7 * k - 5 * s; y: y0 + 7 * s + 5 * k; }
+    LineTo { x: x0 - 7 * k - 5 * s; y: y0 - 7 * s + 5 * k; }
+    Close { }
+}
+
+component Line {
+    in property <Agent> agent;
+    in property <float> home-x;
+    in property <int> index;
+    in property <bool> open;
+    in property <bool> cords;
+    private property <bool> in: agent.plug == Plug.ready || agent.plug == Plug.confirm;
+    private property <float> plug-x: in ? home-x : home-x + (index - 1) * (agent.plug == Plug.working ? 5 : 18);
+    private property <float> plug-y: in ? 164 : agent.plug == Plug.working ? 268 : 440;
+    private property <angle> lean: in ? 0deg : agent.plug == Plug.working ? 4deg * (index - 1) : index == 0 ? -7deg : index == 1 ? 3deg : 9deg;
+    private property <float> opened: open && agent.meet-x != 0 ? 1 : 0;
+    animate plug-x, plug-y, lean { duration: 620ms; easing: cubic-bezier(0.3, 0, 0.1, 1); }
+    animate opened { duration: 700ms; easing: cubic-bezier(0.3, 0, 0.1, 1); }
+    width: 500px;
+    height: 540px;
+
+    if agent.plug != Plug.absent && cords && agent.other-x != 0: Cord {
+        from-x: plug-x + 7 * opened; from-y: plug-y + 8; home-x: home-x; bend: 16;
+        meet-x: agent.other-x; meet-y: agent.other-y; open: opened;
+        opacity: opened;
+    }
+    if agent.plug != Plug.absent && cords: Cord {
+        from-x: plug-x - (agent.other-x != 0 ? 7 * opened : 0); from-y: plug-y + 8; home-x: home-x; bend: index == 1 ? -16 : 16;
+        meet-x: agent.meet-x; meet-y: agent.meet-y; open: opened;
+    }
+    if agent.plug != Plug.absent && !cords: Cord {
+        from-x: plug-x; from-y: plug-y + 8; home-x: home-x; bend: 10;
+        meet-x: 0; meet-y: 0; open: 0;
+    }
+    if agent.plug != Plug.absent && plug-y > 166: PlugStroke {
+        x0: plug-x; y0: plug-y; lean: lean; a0: -57; a1: -34; c0: 0; c1: 0;
+        stroke: Colors.metal; stroke-width: 10px; stroke-line-cap: round;
+    }
+    if agent.plug != Plug.absent: PlugBody { x0: plug-x; y0: plug-y; lean: lean; }
+    if agent.plug != Plug.absent: PlugStroke {
+        x0: plug-x; y0: plug-y; lean: lean; a0: -10; a1: -10; c0: -14; c1: 14;
+        stroke: Colors.pink; stroke-width: 4px;
+    }
+}
+
+component Socket {
+    in property <Agent> agent;
+    private property <bool> absent: agent.plug == Plug.absent;
+    width: 150px;
+    height: 160px;
+    accessible-role: image;
+    accessible-label: agent.label;
+    Rectangle {
+        x: 75px - self.width / 2; y: 18px - self.height / 2;
+        width: 14px; height: 14px; border-radius: 7px;
+        background: agent.plug == Plug.ready ? Colors.pink : agent.plug == Plug.confirm || agent.plug == Plug.failed ? transparent : Colors.hole;
+        border-width: agent.plug == Plug.confirm ? 3px : 0px;
+        border-color: Colors.pink;
+        opacity: absent ? 0.25 : 1;
+    }
+    // A cross and not only a color.
+    if agent.plug == Plug.failed: Path {
+        x: 68px; y: 11px; width: 14px; height: 14px;
+        viewbox-width: 14; viewbox-height: 14;
+        stroke: Colors.ink; stroke-width: 3px; stroke-line-cap: round;
+        MoveTo { x: 2; y: 2; } LineTo { x: 12; y: 12; }
+        MoveTo { x: 12; y: 2; } LineTo { x: 2; y: 12; }
+    }
+    Text {
+        x: 0; y: 34px; width: 150px;
+        horizontal-alignment: center;
+        text: agent.name;
+        font-family: "Red Hat Text"; font-size: 16px; font-weight: 600;
+        color: absent ? Colors.soft : Colors.ink;
+        accessible-role: none;
+    }
+    Rectangle {
+        x: 43px; y: 68px; width: 64px; height: 64px; border-radius: 32px;
+        background: Colors.ring; opacity: absent ? 0.4 : 1;
+    }
+    Rectangle {
+        x: 58px; y: 83px; width: 34px; height: 34px; border-radius: 17px;
+        background: Colors.hole; opacity: absent ? 0.25 : 1;
+    }
+}
+
+// A message on the open line.
+component Message inherits Rectangle {
+    in property <Agent> left;
+    in property <Agent> right;
+    in property <float> left-x;
+    in property <float> right-x;
+    in property <float> at;
+    private property <float> half: at < 0.5 ? at * 2 : (1 - at) * 2;
+    private property <float> home-x: at < 0.5 ? left-x : right-x;
+    private property <float> meet-x: (left-x + right-x) / 2;
+    in property <float> meet-y;
+    private property <float> u: 1 - half;
+    private property <float> px: u * u * u * home-x + 3 * u * u * half * home-x + 3 * u * half * half * (meet-x - (meet-x - home-x) * 0.55) + half * half * half * meet-x;
+    private property <float> py: u * u * u * 172 + 3 * u * u * half * (172 + (meet-y - 172) * 0.75) + 3 * u * half * half * meet-y + half * half * half * meet-y;
+    visible: at > 0.06 && at < 0.94;
+    width: 10px; height: 10px; border-radius: 5px;
+    x: px * 1px - 5px; y: py * 1px - 5px;
+    background: white;
+}
+
+component Button {
+    private property <bool> by-keyboard;
+    in property <string> text;
+    in property <bool> primary;
+    callback clicked;
+    forward-focus: focus;
+    public function take-focus() { focus.focus(); }
+    horizontal-stretch: 0;
+    height: 48px;
+    min-width: label.preferred-width + (primary ? 56px : 4px);
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { clicked(); }
+    focus := FocusScope {
+        focus-changed-event(reason) => { by-keyboard = reason == FocusReason.tab-navigation; }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") { clicked(); return accept; }
+            return reject;
+        }
+    }
+    Rectangle {
+        border-radius: 24px;
+        background: primary ? (touch.pressed ? Colors.soft : Colors.ink) : transparent;
+    }
+    Rectangle {
+        x: -4px; y: -4px; width: parent.width + 8px; height: parent.height + 8px;
+        border-radius: 28px; border-width: focus.has-focus && by-keyboard ? 3px : 0px; border-color: Colors.pink;
+    }
+    label := Text {
+        text: root.text;
+        font-family: "Red Hat Text"; font-size: primary ? 16px : 15px; font-weight: primary ? 650 : 500;
+        color: primary ? Colors.button-text : touch.has-hover ? Colors.ink : Colors.soft;
+        horizontal-alignment: center; vertical-alignment: center;
+        accessible-role: none;
+    }
+    if !primary: Rectangle {
+        x: label.x; y: parent.height / 2 + 12px; width: label.width; height: 1px;
+        background: Colors.soft;
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+component Check {
+    in property <string> text;
+    in-out property <bool> checked;
+    height: max(24px, label.preferred-height);
+    accessible-role: checkbox;
+    accessible-label: text;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-action-default => { checked = !checked; }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " ") { checked = !checked; return accept; }
+            return reject;
+        }
+    }
+    Rectangle {
+        x: -5px; y: -5px; width: 32px; height: 32px; border-radius: 9px;
+        border-width: focus.has-focus ? 3px : 0px; border-color: Colors.pink;
+    }
+    Rectangle {
+        x: 0; y: 0; width: 22px; height: 22px; border-radius: 5px;
+        border-width: 2px; border-color: Colors.ink;
+        background: checked ? Colors.ink : transparent;
+        if checked: Path {
+            width: 22px; height: 22px; viewbox-width: 22; viewbox-height: 22;
+            stroke: Colors.button-text; stroke-width: 3px; stroke-line-cap: round; stroke-line-join: round;
+            MoveTo { x: 6; y: 11.5; } LineTo { x: 9.5; y: 15; } LineTo { x: 16; y: 7.5; }
+        }
+    }
+    label := Text {
+        x: 34px; y: 1px; width: root.width - 34px;
+        text: root.text; wrap: word-wrap;
+        font-family: "Red Hat Text"; font-size: 15.5px; font-weight: 420; color: Colors.ink;
+        accessible-role: none;
+    }
+    TouchArea { mouse-cursor: pointer; clicked => { checked = !checked; } }
+}
+
+component WindowButton {
+    in property <string> label;
+    in property <bool> close;
+    callback clicked;
+    width: 46px;
+    height: 34px;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { clicked(); }
+    Rectangle { background: touch.has-hover ? (close ? #c42b1c : Colors.ring) : transparent; }
+    Path {
+        x: 18px; y: 12px; width: 10px; height: 10px; viewbox-width: 10; viewbox-height: 10;
+        stroke: close && touch.has-hover ? white : Colors.ink; stroke-width: 1px;
+        commands: close ? "M 0 0 L 10 10 M 10 0 L 0 10" : "M 0 5 L 10 5";
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+export component SetupWindow inherits Window {
+    in property <string> title-text;
+    in property <string> body-text;
+    in property <[Row]> rows;
+    in property <string> primary-text;
+    in property <string> secondary-text;
+    in property <string> check-text;
+    in property <string> minimize-text;
+    in property <string> close-text;
+    in property <string> details-text;
+    in property <[Agent]> agents;
+    // The line is open: the cords go from agent to agent.
+    in property <bool> open;
+    in property <bool> cords: true;
+    // The messages that cross the open line, twice: 0 to 1.
+    in property <bool> link-1-on;
+    in property <bool> link-2-on;
+    private property <float> link-1: open && link-1-on ? 1 : 0;
+    private property <float> link-2: open && link-2-on ? 1 : 0;
+    animate link-1 { delay: 500ms; duration: 1400ms; iteration-count: 2; easing: ease-in-out; }
+    animate link-2 { delay: 900ms; duration: 1400ms; iteration-count: 2; easing: ease-in-out; }
+    in-out property <bool> checked;
+    in-out property <bool> force-dark <=> Colors.dark;
+    callback primary();
+    callback secondary();
+    callback details();
+    callback minimize();
+    callback close-window();
+    callback drag();
+
+    title: "InBand";
+    icon: @image-url("icon.png");
+    width: 860px;
+    height: 540px;
+    no-frame: true;
+    background: Colors.side;
+    default-font-family: "Red Hat Text";
+
+    public function focus-primary() { main-button.take-focus(); }
+
+    forward-focus: main-button;
+
+    TouchArea {
+        height: 60px;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) { root.drag(); }
+        }
+    }
+
+    Text {
+        x: 40px; y: 34px; text: "InBand";
+        font-family: "Red Hat Display"; font-size: 17px; font-weight: 800; color: Colors.ink;
+    }
+
+    VerticalLayout {
+        x: 40px; y: 112px; width: 290px; height: 388px;
+        alignment: start;
+        spacing: 16px;
+        Text {
+            text: title-text; wrap: word-wrap;
+            font-family: "Red Hat Display"; font-size: 35px; font-weight: 750; letter-spacing: -0.8px; line-height-factor: 1.1;
+            color: Colors.ink;
+            accessible-role: text; accessible-label: title-text;
+        }
+        if body-text != "": Text {
+            text: body-text; wrap: word-wrap; font-size: 16px; font-weight: 420; color: Colors.soft;
+        }
+        if rows.length > 0: VerticalLayout {
+            spacing: 13px;
+            padding-top: 4px;
+            for row in rows: VerticalLayout {
+                spacing: 1px;
+                Text { text: row.title; wrap: word-wrap; font-size: 15.5px; font-weight: 650; color: Colors.ink; }
+                Text { text: row.text; wrap: word-wrap; font-size: 15.5px; font-weight: 420; color: Colors.soft; }
+            }
+        }
+        if check-text != "": VerticalLayout {
+            padding-top: 8px;
+            Check { text: check-text; checked <=> root.checked; }
+        }
+    }
+
+    HorizontalLayout {
+        x: 40px; y: 456px; width: 310px; height: 48px;
+        alignment: start;
+        spacing: 22px;
+        main-button := Button {
+            visible: primary-text != ""; primary: true; text: primary-text;
+            clicked => { if (primary-text != "") { root.primary(); } }
+        }
+        if secondary-text != "": Button { text: secondary-text; clicked => { root.secondary(); } }
+        if details-text != "": Button { text: details-text; clicked => { root.details(); } }
+    }
+
+    Rectangle {
+        x: 360px; y: 0; width: 500px; height: 540px; background: Colors.panel; clip: true;
+        for agent[i] in agents: Socket { agent: agent; x: (96 + 154 * i) * 1px - 75px; y: 50px; }
+        for agent[i] in agents: Line {
+            x: 0; y: 0; agent: agent; home-x: 96 + 154 * i; index: i; open: open; cords: cords;
+        }
+        if link-1 > 0: Message { left-x: root.one-left; right-x: root.one-right; meet-y: root.one-y; at: link-1; }
+        if link-2 > 0: Message { left-x: 250; right-x: 404; meet-y: root.two-y; at: link-2; }
+    }
+    in property <float> one-left: 96;
+    in property <float> one-right: 250;
+    in property <float> one-y: 440;
+    in property <float> two-y: 400;
+
+    HorizontalLayout {
+        x: root.width - 92px; y: 0; width: 92px; height: 34px;
+        WindowButton { label: minimize-text; clicked => { root.minimize(); } }
+        WindowButton { label: close-text; close: true; clicked => { root.close-window(); } }
+    }
+}

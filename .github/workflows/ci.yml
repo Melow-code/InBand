@@ -57,6 +57,60 @@ jobs:
         shell: pwsh
         run: tests/claude_windows.ps1 "$PWD/target/debug/inband.exe"
 
+  # The setup of Windows: its window in each state, a real install in it, and the silent install.
+  setup:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Check the window
+        working-directory: setup
+        run: |
+          cargo fmt --check
+          if ($LASTEXITCODE) { exit 1 }
+          cargo clippy --release --all-targets --all-features --locked -- -D warnings
+          if ($LASTEXITCODE) { exit 1 }
+          cargo test --release --locked
+
+      - name: Build the setup
+        run: |
+          $env:RUSTFLAGS = '-C target-feature=+crt-static'
+          cargo build --release --locked
+          if ($LASTEXITCODE) { exit 1 }
+          $version = (target/release/inband --version) -replace 'inband ', ''
+          "VERSION=$version" >> $env:GITHUB_ENV
+          packaging/windows/window.ps1 inband-window.exe
+          packaging/windows/setup_inno.ps1
+          packaging/windows/build.ps1 target/release/inband.exe inband-window.exe $version
+          packaging/windows/window.ps1 InBand-Setup.exe InBand-Engine.exe
+          packaging/windows/window.ps1 preview-setup.exe InBand-Engine.exe -Features preview
+          packaging/windows/window.ps1 preview-window.exe -Features preview
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: setup
+          path: |
+            InBand-Setup.exe
+            InBand-Engine.exe
+
+      - name: Screenshots, and an install in the window
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/window_shots.ps1 InBand-Setup.exe preview-setup.exe preview-window.exe shots
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: shots
+          path: shots
+
+      - name: Silent install, upgrade and uninstall
+        run: tests/windows_setup.ps1 "$PWD\InBand-Setup.exe" $env:VERSION
+
   audit:
     # The dependencies are the same on all systems: one check is sufficient.
     runs-on: ubuntu-latest
@@ -70,19 +124,21 @@ jobs:
         run: |
           cargo install cargo-audit --locked
           cargo audit --deny warnings
+          cargo audit --deny warnings --file setup/Cargo.lock
 
   # The ruleset of main requires one check with the name `test`. It passes only when all the jobs
   # above pass: a job that fails, stops or does not run makes it fail.
   required:
     name: test
-    needs: [test, audit]
+    needs: [test, setup, audit]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Check the results
         env:
           TEST: ${{ needs.test.result }}
+          SETUP: ${{ needs.setup.result }}
           AUDIT: ${{ needs.audit.result }}
         run: |
-          echo "test: $TEST, audit: $AUDIT"
-          [ "$TEST" = success ] && [ "$AUDIT" = success ]
+          echo "test: $TEST, setup: $SETUP, audit: $AUDIT"
+          [ "$TEST" = success ] && [ "$SETUP" = success ] && [ "$AUDIT" = success ]
