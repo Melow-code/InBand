@@ -56,7 +56,7 @@ impl RealWake {
         Ok(Self {
             http,
             timeout,
-            find: running_codex,
+            find: platform::running_codex_app,
         })
     }
 }
@@ -114,10 +114,13 @@ async fn wake_codex(
     };
     let child = match start(OsStr::new(&command)) {
         // The desktop application of Codex has its program in its own directory, not on the `PATH`.
-        Err(error) if error.kind() == ErrorKind::NotFound => match running(find).await {
-            Some(program) => start(program.as_os_str()),
-            None => Err(error),
-        },
+        // A path that the user gave stays the only one.
+        Err(error) if error.kind() == ErrorKind::NotFound && !command.contains(['/', '\\']) => {
+            match tokio::time::timeout(timeout, running(find)).await {
+                Ok(Some(program)) => start(program.as_os_str()),
+                _ => Err(error),
+            }
+        }
         child => child,
     };
     let child = match child {
@@ -150,10 +153,6 @@ async fn wake_codex(
 /// Looks for a program that this user runs, away from the thread of the requests.
 async fn running(find: fn() -> Option<PathBuf>) -> Option<PathBuf> {
     tokio::task::spawn_blocking(find).await.ok()?
-}
-
-fn running_codex() -> Option<PathBuf> {
-    platform::running_program("codex")
 }
 
 /// One session of the `GET /session` answer of `OpenCode`.

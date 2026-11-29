@@ -186,7 +186,8 @@ pub fn replace_executable(new: &Path, target: &Path) -> io::Result<()> {
     })
 }
 
-/// Returns a path as the program of a command line, for `PowerShell`, `cmd` and Git Bash.
+/// Returns a path as the program of a command line, for `PowerShell`, `cmd` and Git Bash. A path
+/// with `$` or a backtick does not run in all of them.
 ///
 /// `PowerShell` reads a line that starts with a quote as a text, not as a command. So the quotes, if
 /// the path needs them, start after the drive: `C:/"Users/A B/inband.exe"`.

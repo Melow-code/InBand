@@ -87,7 +87,7 @@ pub fn names(language: Language, model: &Model) -> Vec<(&'static str, String)> {
 /// What is left to do for an agent that asks the user to accept InBand.
 #[must_use]
 pub fn hint(language: Language) -> String {
-    language.pick("1 clic à faire", "1 click to go")
+    language.pick("1 clic à faire", "1 click left")
 }
 
 /// What the screen reader says for an agent.

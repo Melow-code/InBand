@@ -157,6 +157,17 @@ mod codex_cli {
     }
 
     #[tokio::test]
+    async fn a_path_that_the_user_gave_is_not_replaced() {
+        let mut wake = RealWake::new().unwrap();
+        wake.find = || panic!("no search");
+        let target = codex_target(FsPath::new("/nonexistent/codex"), "p");
+        let result = wake
+            .dispatch(&target, input(Some(CODEX_SESSION), "codex-x", "p"))
+            .await;
+        assert!(result.detail.contains("cannot start"), "{result:?}");
+    }
+
+    #[tokio::test]
     async fn codex_wake_fails_cleanly_without_cli_or_session() {
         let mut wake = RealWake::new().unwrap();
         wake.find = || None;
@@ -177,6 +188,34 @@ mod codex_cli {
             .await;
         assert_eq!(no_session.disposition, WakeDisposition::Failed);
     }
+}
+
+/// The Codex of npm is a batch file on Windows, and the prompt has quotes.
+#[cfg(windows)]
+#[tokio::test]
+async fn codex_wake_runs_the_batch_file_of_npm() {
+    let dir = std::env::temp_dir().join(format!("inband wake {}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("codex.cmd");
+    std::fs::write(&script, "@echo %*> \"%~dp0args.txt\"\r\n").unwrap();
+    let prompt = "read for=\"{mailbox}\" & reply";
+    let target = WakeTarget::Codex {
+        command: script.display().to_string(),
+        retry_delays_seconds: Vec::new(),
+        common: common(prompt),
+    };
+    let session = "019f6767-789c-73b2-bc5c-ac8575f29efd";
+    let result = RealWake::new()
+        .unwrap()
+        .dispatch(&target, input(Some(session), "codex-x", prompt))
+        .await;
+    assert_eq!(result.disposition, WakeDisposition::Queued, "{result:?}");
+    let args = std::fs::read_to_string(dir.join("args.txt")).unwrap();
+    assert!(
+        args.contains("queue") && args.contains(session) && args.contains("reply"),
+        "{args}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A fake `OpenCode` server: it lists sessions, and keeps the prompts that it receives.

@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::path::Path;
 
 use serde_json::{Map, Value};
 use url::{Host, Url};
@@ -279,15 +280,17 @@ fn prompt(value: Option<&Value>, path: &str) -> Result<String, ConfigError> {
 
 /// Reads the path or the name of an executable.
 ///
-/// The daemon runs it without a shell, so the value can contain only letters, digits, `_`, `.`, `/`
-/// and `-`. A shell command such as `codex; rm -rf ~` is refused.
+/// The daemon runs it without a shell. A full path can have a drive and spaces. Another value can
+/// contain only letters, digits, `_`, `.`, `/` and `-`: a shell command such as `codex; rm -rf ~` is
+/// refused.
 fn command(value: Option<&Value>, path: &str) -> Result<String, ConfigError> {
     let text = string(value, path)?.trim();
     if text.is_empty() {
         return Err(invalid(path, Problem::Empty));
     }
     let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-');
-    if !text.bytes().all(allowed) {
+    let full_path = Path::new(text).is_absolute() && !text.contains(char::is_control);
+    if !full_path && !text.bytes().all(allowed) {
         return Err(invalid(path, Problem::ShellCommand));
     }
     Ok(text.to_owned())
@@ -612,6 +615,28 @@ mod tests {
             ))
             .contains("wake")
         );
+    }
+
+    #[test]
+    fn a_command_is_a_name_or_a_full_path() {
+        let read = |text: &str| command(Some(&Value::from(text)), "c").is_ok();
+        let full = if cfg!(windows) {
+            r"C:\Users\A B\npm\codex.cmd"
+        } else {
+            "/Applications/My Apps/codex"
+        };
+        for good in ["codex", "./bin/codex", full] {
+            assert!(read(good), "{good}");
+        }
+        for bad in [
+            "codex; rm",
+            "my codex",
+            "codex|x",
+            "",
+            &format!("{full}\nx"),
+        ] {
+            assert!(!read(bad), "{bad}");
+        }
     }
 
     #[test]

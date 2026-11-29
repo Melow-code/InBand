@@ -72,25 +72,35 @@ pub fn process_info(id: u32) -> Option<ProcessInfo> {
     Some(ProcessInfo { args, env })
 }
 
-/// Returns the path of a program `name` that this user runs now, or `None`.
+/// Returns the Codex program of the desktop application that this user runs now, or `None`.
+///
+/// Only a program in a directory that an agent in a sandbox cannot write: the daemon has no sandbox.
 #[must_use]
-pub fn running_program(name: &str) -> Option<std::path::PathBuf> {
-    find_program(command_lines(), name)
+pub fn running_codex_app() -> Option<std::path::PathBuf> {
+    let apps = process_env()
+        .get("ProgramFiles")
+        .map_or_else(|| "C:/Program Files".to_owned(), Clone::clone);
+    process::programs()
+        .into_iter()
+        .find(|(program, args)| is_codex_app(SYSTEM, &apps, &program.display().to_string(), args))
+        .map(|(program, _)| program)
 }
 
-fn find_program(lines: Vec<Vec<String>>, name: &str) -> Option<std::path::PathBuf> {
-    lines
-        .into_iter()
-        .filter_map(|line| line.into_iter().next().map(std::path::PathBuf::from))
-        .find(|program| {
-            program.is_absolute()
-                && program.is_file()
+/// `Codex.exe` and `MacOS/Codex` are the window of the application, `codex` its program.
+fn is_codex_app(system: System, apps: &str, program: &str, args: &[String]) -> bool {
+    let slashes = |text: &str| text.replace('\\', "/");
+    let program = slashes(program);
+    let ours = match system {
+        System::Windows => {
+            let store = format!("{}/WindowsApps/OpenAI.Codex_", slashes(apps));
+            program.ends_with("/codex.exe")
                 && program
-                    .file_name()
-                    .and_then(|file| file.to_str())
-                    .and_then(|file| file.strip_suffix(std::env::consts::EXE_SUFFIX))
-                    .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
-        })
+                    .get(..store.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(&store))
+        }
+        System::Unix => program.starts_with("/Applications/") && program.ends_with("/codex"),
+    };
+    ours && !program.contains("/../") && args.iter().any(|arg| arg == "app-server")
 }
 
 /// Returns the command lines of the processes of this user, the program first.
@@ -196,22 +206,26 @@ mod process_tests {
     }
 
     #[test]
-    fn a_running_program_has_the_name_and_a_full_path() {
-        let dir = std::env::temp_dir().join(format!("inband-running-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = |name: &str| {
-            let path = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-            std::fs::write(&path, "").unwrap();
-            path.display().to_string()
-        };
-        let (other, codex) = (file("codex-helper"), file("codex"));
-        let gone = dir.join("gone").join("codex").display().to_string();
-        let line = |program: &str| vec![program.to_owned(), "app-server".to_owned()];
-        let none = [line("codex"), line(&other), line(&gone), Vec::new()];
-        assert_eq!(find_program(none.to_vec(), "codex"), None);
-        let lines = [none.to_vec(), vec![line(&codex)]].concat();
-        assert_eq!(find_program(lines, "codex"), Some(codex.into()));
-        std::fs::remove_dir_all(dir).unwrap();
+    fn only_the_program_of_the_codex_application_wakes_codex() {
+        let apps = r"C:\Program Files";
+        let store = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1_x64__2p2\app";
+        let server = ["codex".to_owned(), "app-server".to_owned()];
+        let is = |system, program: &str| is_codex_app(system, apps, program, &server);
+        let windows = |program: &str| is(System::Windows, program);
+        assert!(windows(&format!(r"{store}\resources\codex.exe")));
+        assert!(!windows(&format!(r"{store}\Codex.exe")), "the window");
+        assert!(!windows(r"C:\Users\dev\project\codex.exe"));
+        assert!(!windows(r"C:\Users\dev\OpenAI.Codex_1\codex.exe"));
+        assert!(!windows(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_1\..\..\x\codex.exe"
+        ));
+        let mac = |program: &str| is(System::Unix, program);
+        assert!(mac("/Applications/Codex.app/Contents/Resources/codex"));
+        assert!(!mac("/Applications/Codex.app/Contents/MacOS/Codex"));
+        assert!(!mac("/Users/dev/project/codex"));
+        let other = ["codex".to_owned(), "exec-server".to_owned()];
+        let program = "/Applications/Codex.app/Contents/Resources/codex";
+        assert!(!is_codex_app(System::Unix, apps, program, &other));
     }
 
     /// The process of another user is not one that this user must open again.

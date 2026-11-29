@@ -35,6 +35,8 @@ wire_api = "responses"
 "@ | Set-Content (Join-Path $profileDir '.codex\config.toml')
   $saved = @{}
   $variables = @{
+    # A first install with codex on the PATH failed in 2.2.0.
+    PATH = "$(Split-Path $codex);$env:PATH"
     USERPROFILE = $profileDir; HOME = $profileDir; LOCALAPPDATA = (Join-Path $profileDir 'local')
     # Codex does not read USERPROFILE.
     CODEX_HOME = (Join-Path $profileDir '.codex')
@@ -48,6 +50,8 @@ wire_api = "responses"
     $inband = Join-Path $profileDir 'inband.exe'
     $installed = & $Binary install --no-service --binary $inband 2>&1
     if ($LASTEXITCODE -ne 0) { $installed | Out-Host; throw 'the install failed' }
+    $command = (Get-Content -Raw (Join-Path $profileDir 'local\inband\config.json') | ConvertFrom-Json).wake.codex.command
+    if ($command -notlike '*\codex.cmd') { throw "the wake runs $command" }
     if ($old) {
       $hooks = Join-Path $profileDir '.codex\hooks.json'
       $command = '"' + $inband.Replace('\', '/') + '" hook codex'

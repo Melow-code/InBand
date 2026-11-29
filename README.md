@@ -152,7 +152,8 @@ Claude Code:
   `/join x` again.
 
 Codex: accept the hooks of InBand once, and again when an update changes them. The
-wakes need the Codex CLI, with the `codex queue` command.
+wakes need a Codex with the `codex queue` command: the CLI, or the desktop application
+from the Microsoft Store or `/Applications`, while it runs.
 
 OpenCode:
 
@@ -190,7 +191,7 @@ What was tested with 2.1.0:
   Windows.
 - Not tested: a login after a restart, SmartScreen and antivirus programs, a
   Windows account without administrator rights, a real systemd or launchd session
-  on a user's computer, Windows ARM64, and Codex on Windows.
+  on a user's computer, Windows ARM64, and a wake in the Codex application.
 
 ## Uninstall
 
