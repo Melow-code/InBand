@@ -357,6 +357,23 @@ mod tests {
         }
     }
 
+    /// The files of the releases so far. No line goes away: a user can come from any of them.
+    #[test]
+    fn the_files_of_the_old_releases_stay_in_the_list() {
+        for digest in [
+            // 2.0.0 and 2.1.0: the commands of Claude Code, of OpenCode, and the plugin.
+            "e1420e1d5da9cdd16ce2026cfe568977886781c091ea89383ba720f6862f614f",
+            "66938563e7fd29f6ccf34bd629d0df47f43fddcc969d694d6bfa3f2a379d1358",
+            "439c32753866e9785a901f85000b5eb33912868cfdd4b1289c810cc7fb58341c",
+            "679dd4bd2413aa676f58492bbc4467b7552cea0e2b8782a9688868289260bbc7",
+            "ceb95f9591eecf3360e1cbc1cb363738578410bf72d7fc78c94f3c53e0f8caed",
+            "00ead03118cf4d3be35ad51747240ec54b4f456cc1bb17fa23a2606711c21f48",
+            "8f3eb1ac576877fb00c0209bf22b7a02a7680f5bbb88437d651791522c4d592e",
+        ] {
+            assert!(PUBLISHED.contains(&digest), "{digest}");
+        }
+    }
+
     #[test]
     fn a_file_of_a_release_is_known_by_its_whole_text() {
         for text in CLAUDE_COMMANDS.iter().chain(&OPENCODE_COMMANDS) {
