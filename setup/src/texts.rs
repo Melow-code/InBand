@@ -128,7 +128,7 @@ fn agent_row(language: Language, agent: &Agent) -> String {
             "Close it, then open it again: it asks you to accept InBand.",
         ),
         (Plug::Off, _) => language.pick(
-            "Vous y avez désactivé InBand : il le reste.",
+            "Vous y avez désactivé InBand : il reste désactivé.",
             "You turned InBand off there: it stays off.",
         ),
         (Plug::Failed, _) => language.pick(
