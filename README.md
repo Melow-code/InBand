@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 InBand carries mail between the coding agent sessions on your computer:
-Claude Code, Codex and OpenCode 1. One session is the lead. It sends tasks to
+Claude Code, Codex and OpenCode. One session is the lead. It sends tasks to
 the other sessions and gets their results back.
 
 It is for people who run several agent sessions at the same time, with more
@@ -29,9 +29,9 @@ than one client. If you use only Claude Code, look first at its built-in
 flowchart LR
     user([User]) --- lead["Claude Code<br/>lead"]
     lead <-->|shim| daemon[("InBand<br/>daemon + SQLite")]
-    daemon <-->|shim + channel| w1["Claude Code<br/>worker"]
+    daemon <-->|shim + hooks| w1["Claude Code<br/>worker"]
     daemon <-->|shim + codex queue| w2["Codex<br/>worker"]
-    daemon <-->|plugin + prompt_async| w3["OpenCode 1<br/>worker"]
+    daemon <-->|plugin| w3["OpenCode<br/>worker"]
 ```
 
 ## Install
@@ -47,9 +47,11 @@ It downloads the binary of the latest release, checks its SHA-256 and runs
 `./install.sh` builds InBand with Rust instead.
 
 **Windows** (x86_64): run `InBand-Setup.exe` from the
-[latest release](https://github.com/Melow-code/InBand/releases/latest). It does
-not need administrator rights. The file is not signed, so SmartScreen can show
-a warning.
+[latest release](https://github.com/Melow-code/InBand/releases/latest). It
+connects your agents in one window, in French or in English, with no command to
+type. It does not need administrator rights. The file is not signed, so
+SmartScreen can show a warning. The window is
+[made with Slint](https://slint.dev).
 
 `inband install`:
 
@@ -63,7 +65,9 @@ a warning.
   Linux, a launchd agent on macOS, a Run key on Windows. On Linux, the first
   install also turns on linger, so the daemon runs after you log out.
 
-Read the lines below "Still to do" at the end of its output. Without systemd,
+Read the lines below "Still to do" at the end of its output, if there are any.
+When Codex opens, it asks you to review the hooks of InBand: accept them. Without
+systemd,
 start the daemon with `inband start`.
 
 To upgrade, install again. A v1 install migrates, see
@@ -80,25 +84,10 @@ Agents on another machine than the daemon: see
 
 This example uses two Claude Code sessions.
 
-1. Open two terminals, in two different directories. In each one, run:
-
-   ```sh
-   claude --dangerously-load-development-channels server:inband
-   ```
-
-   Claude Code shows a warning about development channels. Select "I am using
-   this for local development" to continue. InBand needs this option to show
-   mail as it arrives, see [Limits](#limits).
+1. Open Claude Code in two terminals, in two different directories.
 
 2. In the first session, type `/lead demo`. In the second one, type
-   `/join demo`. The lead then gets a notice:
-
-   ```
-   ← inband: claude-web-c3d4 joined team demo as a worker.
-   ```
-
-   Your mailbox name is different: it has the name of the directory and 4
-   characters of the session ID.
+   `/join demo`. The first session wakes: it has a notice in its mail.
 
 3. In the first session, type:
 
@@ -108,8 +97,8 @@ This example uses two Claude Code sessions.
 
    Claude Code can ask you to approve the InBand tools, in both sessions.
 
-4. The second session shows a line that starts with `← inband:`, and answers.
-   The answer appears in the first session in the same way.
+4. The second session wakes, reads its mail and answers. The answer wakes the
+   first session in the same way.
 
 To use Codex as the worker, start `codex`, send one message, trust the InBand
 hooks when Codex asks, then type `$join demo`. The daemon wakes Codex when mail
@@ -147,25 +136,23 @@ SQLite stores the mail on your computer. It stays unread until `get_messages`.
 
 Claude Code:
 
-- It shows mail as it arrives only with
-  `--dangerously-load-development-channels server:inband`. Channels are a
-  research preview of Claude Code. They are not available on Amazon Bedrock,
-  Google Cloud or Microsoft Foundry, and Team and Enterprise organizations must
-  turn them on. See the
-  [Claude Code documentation](https://code.claude.com/docs/en/channels).
-- If the first screen says "Channels are not currently available", InBand does
-  not push mail into the session. The mail stays unread until the agent calls
-  `get_messages`.
+- An idle session wakes for its mail after its first turn, with a background
+  `Stop` hook. At most one wake in 30 s and 20 in an hour for a session. A wake
+  is one turn of the model. See
+  [waking idle sessions](docs/reference.md#waking-idle-sessions).
+- The text of the mail is in the answer of `get_messages`, not in the wake. With
+  `--dangerously-load-development-channels server:inband`, a research preview of
+  Claude Code, the mail appears in the session as it arrives instead.
 - After `/clear`, the session has a new mailbox and is solo. Type `/lead x` or
   `/join x` again.
 
-Codex: the CLI must have the `codex queue` command.
+Codex: accept the hooks of InBand once, and again when an update changes them. The
+wakes need the Codex CLI, with the `codex queue` command.
 
 OpenCode:
 
+- OpenCode 2 wakes its sessions itself, when they were used since it started.
 - Start OpenCode 1 with `opencode --port 14096`, so the daemon can wake it.
-- OpenCode 2 is not supported. OpenCode 2.4.2 refuses `--port`, so InBand
-  cannot wake its sessions.
 
 Security:
 
@@ -174,6 +161,16 @@ Security:
 - InBand does not isolate the processes of one user. An agent that runs shell
   commands as you can read the tokens and sign any request. See
   [the security model](docs/reference.md#security).
+
+What was tested with 2.2.0, with a local script in place of the models:
+
+- The wake of an idle Claude Code 2.1.332 session on Debian 13: one wake for new
+  mail, its limits, and the end of the wait after `/clear`, `/solo` and a crash.
+- OpenCode 2.4.2 on Debian 13: the tools, the team commands and the wakes. OpenCode
+  1.19.6 and 1.2.0: the tools and the team commands.
+- The hooks in Claude Code 2.1.332 on Windows, with and without Git Bash.
+- The Windows setup on a CI machine: each state of its window, an install and an
+  uninstall with the keyboard, and the silent install.
 
 What was tested with 2.1.0:
 
@@ -184,10 +181,9 @@ What was tested with 2.1.0:
   models, so this test says nothing about how well a model uses the tools.
 - Tested on CI machines: the install, the daemon and the uninstall on macOS and
   Windows.
-- Not tested: a login after a restart, the pages of the Windows setup,
-  SmartScreen and antivirus programs, a Windows account without administrator
-  rights, a real systemd or launchd session on a user's computer, Windows ARM64,
-  and OpenCode 1 with this version.
+- Not tested: a login after a restart, SmartScreen and antivirus programs, a
+  Windows account without administrator rights, a real systemd or launchd session
+  on a user's computer, Windows ARM64, and Codex on Windows.
 
 ## Uninstall
 

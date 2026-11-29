@@ -1,5 +1,35 @@
 # Changelog
 
+## 2.2.0
+
+Added
+
+- A new Windows setup: one window, in French or in English, that connects the
+  agents and needs no command. It shows the real state of each agent, and a
+  second run updates or repairs. The Start menu and the Apps list open it. The
+  silent switches of Inno Setup stay.
+- Claude Code wakes an idle session for its mail without
+  `--dangerously-load-development-channels`, with a background `Stop` hook. The
+  wake has no text of the mail, and has limits.
+- OpenCode 2: the tools, the team commands and the wakes, without a port.
+- `inband install --json` and `--events`, and `inband agents`.
+
+Changed
+
+- The install writes the Codex MCP server in `config.toml` itself, so it needs no
+  Codex CLI. The other lines of the file stay byte for byte.
+- A daemon that does not answer is a failed install.
+- On Windows, the Claude Code hook has no quotes, or is in the exec form.
+
+Fixed
+
+- The hooks of Claude Code did not run on Windows without Git Bash.
+- `inband uninstall` keeps the InBand command files that were there before the
+  install, and the directories that the install did not make.
+- `inband uninstall` does not ask to run the binary that it removed.
+- The install finds `claude` and `codex` in `~/.local/bin` and, on Windows, in the
+  directory of npm, when they are not on the `PATH`.
+
 ## 2.1.0 (2026-11-28)
 
 Added
