@@ -1,0 +1,62 @@
+name: Bug
+description: InBand does not do what the documentation says
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Do not report a vulnerability here: see SECURITY.md. Remove tokens and
+        private text from what you paste.
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options: [Linux, macOS, Windows]
+    validations:
+      required: true
+  - type: input
+    id: system-version
+    attributes:
+      label: System version and processor
+      placeholder: Debian 13, x86_64
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Output of `inband --version`
+      placeholder: inband 2.1.0
+    validations:
+      required: true
+  - type: checkboxes
+    id: clients
+    attributes:
+      label: Clients
+      options:
+        - label: Claude Code
+        - label: Codex
+        - label: OpenCode
+  - type: input
+    id: client-versions
+    attributes:
+      label: Client versions
+      description: "`claude --version`, `codex --version`, `opencode --version`"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps
+      description: What you did, what you expected, and what occurred.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log of the daemon
+      description: |
+        Linux: `journalctl --user -u inband -n 50`
+        macOS: `~/.local/share/mcp-servers/inband/daemon.log`
+        Windows: `%LOCALAPPDATA%\inband\daemon.log`
+        After `inband start` on Linux: `~/.local/share/mcp-servers/inband/daemon.log`
+      render: text
