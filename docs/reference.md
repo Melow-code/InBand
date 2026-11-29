@@ -82,8 +82,12 @@ What it keeps:
 The Windows setup works in a new directory with a random name, and starts its
 installer while no other program can change it. Started "as administrator", it does
 nothing: the window says to start it with a double click, and with a silent switch
-the exit code is 11. An account that always has these rights (UAC off, the built-in
-administrator) has no other way, so it works there. Exit code 10: the files are
+the exit code is 11. The window of an installed InBand refuses it in the same way. An
+account that always has these rights (UAC off, the built-in administrator) has no
+other way, so `InBand-Setup.exe` works there. An administrator over SSH, or a task
+with the highest privileges, can get 11: use an account without these rights. winget
+refuses every elevated shell, also on these accounts. The silent uninstall
+(`unins000.exe /VERYSILENT`) does not refuse. Exit code 10: the files are
 installed, but an agent or the daemon failed.
 
 ## Mailboxes
