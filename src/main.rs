@@ -164,9 +164,16 @@ fn env() -> EnvMap {
 async fn hook(client: HookClient) -> Result<ExitCode, String> {
     let payload: Value = serde_json::from_str(&read_stdin()?)
         .map_err(|error| format!("the hook input is not JSON: {error}"))?;
-    let is_stop = payload["hook_event_name"] == "Stop";
-    if matches!(client, HookClient::ClaudeWait) || matches!(client, HookClient::Claude) && is_stop {
-        return claude_wait(&payload).await;
+    if matches!(client, HookClient::ClaudeWait) {
+        // The other starts have a wait, or are in no team yet.
+        return if payload["source"] == "resume" {
+            claude_wait(&payload, waiter::Kind::Resumed).await
+        } else {
+            Ok(ExitCode::SUCCESS)
+        };
+    }
+    if matches!(client, HookClient::Claude) && payload["hook_event_name"] == "Stop" {
+        return claude_wait(&payload, waiter::Kind::Used).await;
     }
     let (id, empty) = match client {
         HookClient::Claude | HookClient::ClaudeWait => ("claude", ""),
@@ -202,7 +209,7 @@ async fn hook(client: HookClient) -> Result<ExitCode, String> {
 
 /// Waits for the mail of a Claude Code session. Claude Code wakes the session when a hook with
 /// `asyncRewake` ends with code 2, and gives it the text of stderr.
-async fn claude_wait(payload: &Value) -> Result<ExitCode, String> {
+async fn claude_wait(payload: &Value, kind: waiter::Kind) -> Result<ExitCode, String> {
     let env = env();
     let session = payload["session_id"].as_str().unwrap_or_default();
     let Some(process) = ClaudeProcess::find_soon(&env, session).await else {
@@ -219,24 +226,21 @@ async fn claude_wait(payload: &Value) -> Result<ExitCode, String> {
     );
     let mailbox = hooks::claude_mailbox(directory, session);
     let daemon = Client::from_env("claude", env.clone()).map_err(|error| error.to_string())?;
-    Ok(
-        match waiter::wait(&daemon, &mailbox, session, settle, false, || {
-            process.is_alive()
-        })
-        .await
-        {
-            Some(text) => {
-                eprintln!("{text}");
-                ExitCode::from(2)
-            }
-            None => ExitCode::SUCCESS,
-        },
-    )
+    let wake = waiter::wait(&daemon, &mailbox, session, settle, kind, || {
+        process.is_alive()
+    })
+    .await;
+    let Some(wake) = wake else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    eprintln!("{}", wake.text);
+    wake.delivered(&daemon, &mailbox, session).await;
+    Ok(ExitCode::from(2))
 }
 
 /// Waits for the mail of an `OpenCode` session. The plugin keeps stdin open: it closes when
 /// `OpenCode` ends.
-async fn opencode_wait(daemon: &Client, session: &str, resumed: bool) -> Result<String, String> {
+async fn opencode_wait(daemon: &Client, session: &str, resumed: bool) -> Result<(), String> {
     let mailbox = opencode_cli::mailbox(session)?;
     let open = Arc::new(AtomicBool::new(true));
     let watched = Arc::clone(&open);
@@ -245,16 +249,21 @@ async fn opencode_wait(daemon: &Client, session: &str, resumed: bool) -> Result<
         let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
         watched.store(false, Ordering::Relaxed);
     });
-    let text = waiter::wait(
-        daemon,
-        &mailbox,
-        session,
-        waiter::SETTLE_SECONDS,
-        resumed,
-        || open.load(Ordering::Relaxed),
-    )
+    let kind = if resumed {
+        waiter::Kind::Reserve
+    } else {
+        waiter::Kind::Used
+    };
+    let settle = waiter::SETTLE_SECONDS;
+    let wake = waiter::wait(daemon, &mailbox, session, settle, kind, || {
+        open.load(Ordering::Relaxed)
+    })
     .await;
-    Ok(text.unwrap_or_default())
+    if let Some(wake) = wake {
+        println!("{}", wake.text);
+        wake.delivered(daemon, &mailbox, session).await;
+    }
+    Ok(())
 }
 
 /// Runs one `inband opencode` action. A failed team command exits with code 1, so the plugin can
@@ -278,7 +287,8 @@ async fn opencode(session: Option<&str>, action: OpencodeAction) -> Result<ExitC
             )
         }
         OpencodeAction::Wait { resumed } => {
-            (opencode_wait(&daemon, session, resumed).await?, false)
+            opencode_wait(&daemon, session, resumed).await?;
+            return Ok(ExitCode::SUCCESS);
         }
         OpencodeAction::Team { command, arguments } => {
             match opencode_cli::team(&daemon, session, &command, &arguments).await {

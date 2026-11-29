@@ -156,7 +156,7 @@ OpenCode names the tools of the plugin `inband_send_message` and so on.
 | OpenCode 2  | The plugin waits for mail and wakes the session in its own process   |
 | OpenCode 1  | `POST /session/<session>/prompt_async` to the session of the mailbox |
 
-Claude Code needs no flag: its `Stop` and `SessionStart` hooks are `async` with `asyncRewake`, the
+Claude Code needs no flag: its `Stop` and resume hooks are `async` with `asyncRewake`, the
 official way to wake an idle session. The hook waits on the daemon and ends
 with code 2 when the session has new mail. Its text has only the number of
 messages and the mailbox; the session reads its mail with `get_messages`.

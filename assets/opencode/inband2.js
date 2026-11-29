@@ -124,15 +124,15 @@ function sessionWaits(wake) {
     child.stdout.on("data", (chunk) => (text += chunk));
     child.stdin.on("error", () => {});
     const forget = () => {
-      if (children.get(sessionID) !== child) return false;
+      if (children.get(sessionID) !== child) return;
       children.delete(sessionID);
       resumed.delete(sessionID);
-      return true;
     };
     child.on("error", forget);
     child.on("close", async () => {
-      const isCurrent = forget();
-      if (!isCurrent || closed || !text.trim()) return;
+      forget();
+      // Also the text of a wait that the first use of the session just ended: it comes once.
+      if (closed || !text.trim()) return;
       try {
         await wake(sessionID, text.trim());
       } catch (error) {

@@ -25,6 +25,18 @@ pub(super) fn read(id: u32) -> Option<(Vec<String>, Vec<String>)> {
     Some((text(process.cmd()), text(process.environ())))
 }
 
+/// The process that started a process.
+pub(super) fn parent(id: u32) -> Option<u32> {
+    let id = Pid::from_u32(id);
+    let mut system = System::new().ok()?;
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[id]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    system.process(id)?.parent().map(Pid::as_u32)
+}
+
 /// The command lines of the processes of this user. A process that hides its command
 /// line gives its program only.
 pub(super) fn command_lines() -> Vec<Vec<String>> {

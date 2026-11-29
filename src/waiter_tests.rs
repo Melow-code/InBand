@@ -75,7 +75,7 @@ async fn a_refusal_ends_the_wait() {
                 "claude-x-0001",
                 SESSION,
                 SETTLE_SECONDS,
-                false,
+                Kind::Used,
                 || true,
             ),
         )
