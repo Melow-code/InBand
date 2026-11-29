@@ -122,10 +122,15 @@ fn rows(language: Language, model: &Model) -> Vec<(String, String)> {
     }
     rows.into_iter()
         .map(|(text, names)| {
-            let text = if names.len() > 1 && text == language.pick("Prêt", "Ready") {
-                language.pick("Prêts", "Ready")
-            } else {
-                text
+            let text = match text.as_str() {
+                "Prêt" if names.len() > 1 => "Prêts".to_owned(),
+                "Fermez-le, puis rouvrez-le." if names.len() > 1 => {
+                    "Fermez-les, puis rouvrez-les.".to_owned()
+                }
+                "Close it, then open it again." if names.len() > 1 => {
+                    "Close them, then open them again.".to_owned()
+                }
+                _ => text,
             };
             (names.join(", "), text)
         })
@@ -240,10 +245,7 @@ fn failed(language: Language, model: &Model, failure: Failure) -> Texts {
             ),
         ),
         Failure::Other => (
-            language.pick(
-                "L’installation n’a pas abouti.",
-                "The installation did not finish.",
-            ),
+            language.pick("Pas terminé.", "Not finished."),
             language.pick(
                 "Rien n’est perdu : réessayez, ou ouvrez les détails.",
                 "Nothing is lost: try again, or open the details.",
@@ -280,6 +282,8 @@ pub fn texts(language: Language, model: &Model) -> Texts {
         Phase::Done => Texts {
             title: if model.update {
                 language.pick("À jour.", "Up to date.")
+            } else if model.links().is_empty() {
+                language.pick("C’est branché.", "Plugged in.")
             } else {
                 language.pick("Ils se parlent.", "They talk.")
             },
@@ -326,5 +330,38 @@ pub fn texts(language: Language, model: &Model) -> Texts {
             details: language.pick("Détails", "Details"),
             ..Texts::default()
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_language_of_windows_is_followed() {
+        assert_eq!(Language::of("fr-CA"), Some(Language::French));
+        assert_eq!(Language::of("en_US"), Some(Language::English));
+        assert_eq!(Language::of("de-DE"), None);
+    }
+
+    #[test]
+    fn the_agents_with_the_same_state_share_a_row() {
+        let mut model = Model::new(true);
+        model.phase = Phase::Done;
+        for agent in &mut model.agents {
+            agent.plug = Plug::Ready;
+            agent.reopen = agent.id != "opencode";
+        }
+        let rows = texts(Language::French, &model).rows;
+        assert_eq!(
+            rows,
+            [
+                (
+                    "Claude Code, Codex".to_owned(),
+                    "Fermez-les, puis rouvrez-les.".to_owned()
+                ),
+                ("OpenCode".to_owned(), "Prêt".to_owned()),
+            ]
+        );
     }
 }
