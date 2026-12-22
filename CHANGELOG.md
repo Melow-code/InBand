@@ -10,6 +10,10 @@ Fixed
 - The Windows setup says to quit the agents near the clock too: the Claude and Codex
   applications stay there when their window closes.
 
+Security
+
+- serde_json 1.0.157 closes RUSTSEC-2026-0649, 0650 and 0659, in the parser of JSON.
+
 ## 2.2.2
 
 Fixed
