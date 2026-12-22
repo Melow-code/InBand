@@ -19,9 +19,9 @@ each other tasks and results. An idle one wakes up when its mail arrives.
 
 ## When to use it
 
-- **Several agents from different makers, open side by side.** InBand carries
-  the mail in every direction, in the terminal and in the desktop apps. You
-  watch each session and type in it when you want.
+- **Several agents from different makers, open side by side.** A lead
+  and its workers write to each other, in the terminal and in the desktop apps.
+  You watch each session and type in it when you want.
 - **All your sessions are Claude Code:** Claude Code has messages between
   sessions built in. Use them.
 - **Claude Code asks Codex for one review:** OpenAI's
@@ -83,7 +83,6 @@ the lead. Each client may ask you once to approve the InBand tools.
 
 - A team has one lead and any number of workers, from any client.
 - Workers write to their lead, the lead writes to its workers.
-- You put each session in its team.
 
 The agents get five MCP tools: `send_message`, `wait_for_messages`,
 `get_messages`, `get_history` and `ping`. InBand stores the mail in SQLite on
@@ -98,8 +97,9 @@ your computer.
 | OpenCode    | yes      | yes                                             |
 
 Claude Code, Codex and OpenCode worked together in one team through their
-desktop apps on Windows 11. [docs/testing.md](docs/testing.md) lists what was
-tested, on which system and with which version.
+desktop apps on Windows 11. On macOS, the desktop apps are untested.
+[docs/testing.md](docs/testing.md) lists what was tested, on which system and
+with which version.
 
 ## Limits
 

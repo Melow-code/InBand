@@ -1,5 +1,5 @@
 @font-face{font-family:"Red Hat Display";font-weight:300 900;font-display:swap;src:url(RedHatDisplay.woff2) format("woff2")}
-:root{--pink:#DE2C78;--deep:#B8145F;--ink:#23101A;--cream:#FFF7F0;--field:#F7E6E1;--bar:#EBD6D2;--dim:#7C5D6A;--pale:#FFD3E4;--green:#0B7F58;--mono:ui-monospace,"Cascadia Mono","SF Mono",Menlo,Consolas,monospace;--pad:clamp(20px,5vw,80px)}
+:root{--pink:#D92873;--deep:#B8145F;--ink:#23101A;--cream:#FFF7F0;--field:#F7E6E1;--bar:#EBD6D2;--dim:#7C5D6A;--pale:#FFD3E4;--green:#0B7F58;--mono:ui-monospace,"Cascadia Mono","SF Mono",Menlo,Consolas,monospace;--pad:clamp(20px,5vw,80px)}
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
 body{margin:0;background:var(--cream);color:var(--ink);font:500 1.125rem/1.55 "Red Hat Display",system-ui,sans-serif}
@@ -31,6 +31,7 @@ main h2{font-size:clamp(2rem,4.4vw,3.6rem);font-weight:900;line-height:1.05;lett
 main section>*{max-width:1280px}
 .film{background:#120A0E;color:#fff}.film :focus-visible{outline-color:#fff}
 .film video{display:block;width:100%;height:auto;aspect-ratio:16/9;border-radius:26px;background:#000}
+.start .sh{margin:0 0 56px}.start .sh p{font-weight:700;margin-bottom:12px}
 .start ol{list-style:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:40px}
 .start pre{align-self:start}
 .start li{display:grid;grid-template-rows:subgrid;grid-row:span 4;gap:10px}
@@ -42,7 +43,8 @@ code{font-family:var(--mono);font-size:.94em}
 .when dl div{display:grid;grid-template-columns:1fr 1fr;gap:8px 48px;padding:26px 0;border-bottom:4px solid var(--ink)}
 .when dt{font-weight:800;font-size:1.3rem;line-height:1.3}
 .when div:nth-child(2){border:0}.when .yes{background:var(--pink);color:#fff;margin:0 calc(var(--pad)/-2);padding:32px calc(var(--pad)/2);border:0;border-radius:26px}.when .yes dd{font-weight:700}
-.facts{background:var(--ink);color:#fff}.facts p{max-width:40em;font-size:1.25rem}
+.facts{background:linear-gradient(90deg,#120E10 36%,transparent 52%),url(limits.jpg) right -9vw center/auto 100% no-repeat #120E10;color:#fff;min-height:min(52vw,860px);display:flex;flex-direction:column;justify-content:center}
+.when{padding-top:0!important}.facts p{max-width:22em;font-size:1.25rem}
 .facts :focus-visible,footer :focus-visible{outline-color:#fff}
 .nums{display:flex;flex-wrap:wrap;gap:16px 72px;margin:28px 0}
 .nums p{font-weight:800;font-size:1.4rem}.nums b{display:block;font-size:clamp(5rem,13vw,10rem);line-height:.95;font-weight:900;color:#FF6FB0}
@@ -54,6 +56,7 @@ footer{background:var(--pink);color:#fff;padding:clamp(64px,9vw,128px) var(--pad
 .links{display:flex;flex-wrap:wrap;gap:12px 28px;margin-top:48px;font-weight:700}
 @media(max-width:760px){
  .set{margin-top:-24px}.set video{aspect-ratio:1;background-image:url(loop-phone.jpg);-webkit-mask-image:linear-gradient(transparent,#000 14%);mask-image:linear-gradient(transparent,#000 14%)}
+ .facts{background:linear-gradient(#120E10,transparent 30%),url(limits.jpg) 45% bottom/auto 62vw no-repeat #120E10;padding-bottom:70vw!important;min-height:0}
  .get{flex-direction:column}.btn,.cmd{justify-content:center}.cmd code{display:none}
  .when dl div{grid-template-columns:1fr}th,td{font-size:1rem}
  nav{gap:8px 20px}nav a:not(.logo){font-size:1rem}nav a[href="#start"]{display:none}

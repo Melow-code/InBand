@@ -12,7 +12,7 @@
 <meta property="og:url" content="https://melow-code.github.io/InBand/">
 <meta property="og:image" content="https://melow-code.github.io/InBand/social.png">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="theme-color" content="#DE2C78">
+<meta name="theme-color" content="#D92873">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="preload" href="RedHatDisplay.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
@@ -31,7 +31,7 @@
     <p>The sessions you have open send each other tasks and results. An idle one wakes up when its mail arrives.</p>
     <div class="get" id="install">
       <a class="btn" id="dl" href="https://github.com/Melow-code/InBand/releases/latest/download/InBand-Setup.exe">Download for Windows</a>
-      <button class="cmd" id="copy" type="button"><span>Linux, macOS</span><code>curl … install.sh | sh</code><span class="copy" role="status">Copy</span></button>
+      <button class="cmd" id="copy" type="button"><span>Linux, macOS</span><code>curl … install.sh | sh</code><span class="copy">Copy</span></button><span id="copied" role="status" class="sr"></span>
     </div>
     <p class="meta">Free, MIT license</p>
   </div>
@@ -46,15 +46,16 @@
 <main>
 <section class="film">
   <h2>28 seconds, with sound</h2>
-  <video controls playsinline preload="none" poster="poster.jpg" width="1920" height="1080">
+  <video controls aria-label="The film of InBand: a cursor moves one cable between three agents, faster and faster. Then InBand plugs them together, and they finish a task." playsinline preload="none" poster="poster.jpg" width="1920" height="1080">
     <source src="inband.mp4" type="video/mp4">
   </video>
 </section>
 
 <section id="start" class="start">
   <h2>Start a team</h2>
+  <div class="sh"><p>Install on Linux and macOS:</p><pre tabindex="0"><code id="line">curl --proto '=https' --tlsv1.2 -fsSL https://github.com/Melow-code/InBand/releases/latest/download/install.sh | sh</code></pre></div>
   <ol>
-    <li><img src="step-1.jpg" width="960" height="720" alt="" loading="lazy"><h3>Pick the lead</h3><p>In Claude Code, or any of the three:</p><pre><code>/lead demo</code></pre></li>
+    <li><img src="step-1.jpg" width="960" height="720" alt="" loading="lazy"><h3>Pick the lead</h3><p>In Claude Code or OpenCode. Codex takes <code>$lead demo</code>, after a first message.</p><pre><code>/lead demo</code></pre></li>
     <li><img src="step-2.jpg" width="960" height="720" alt="" loading="lazy"><h3>Add workers</h3><p>In each other session. Codex takes <code>$join demo</code>.</p><pre><code>/join demo</code></pre></li>
     <li><img src="step-3.jpg" width="960" height="720" alt="" loading="lazy"><h3>Ask the lead</h3><p>Workers wake up, do the task and answer.</p><pre><code>Ask the worker of my team to write
 the tests, then review them.</code></pre></li>
@@ -66,7 +67,7 @@ the tests, then review them.</code></pre></li>
   <dl>
     <div><dt>All your sessions are Claude Code</dt><dd>Claude Code has messages between sessions built in. Use them.</dd></div>
     <div><dt>Claude Code asks Codex for one review</dt><dd>OpenAI's <a href="https://github.com/openai/codex-plugin-cc">Codex plugin for Claude Code</a> does this well.</dd></div>
-    <div class="yes"><dt>Claude Code, Codex or OpenCode open side by side, each one writing to the others</dt><dd>Use InBand. You keep every session on screen, watch it, and type in it when you want.</dd></div>
+    <div class="yes"><dt>Claude Code, Codex or OpenCode open side by side, handing work to each other</dt><dd>Use InBand. You keep every session on screen, watch it, and type in it when you want.</dd></div>
   </dl>
 </section>
 
@@ -87,7 +88,7 @@ the tests, then review them.</code></pre></li>
       <tr><th scope="row">OpenCode</th><td>Yes</td><td>OpenCode Desktop</td></tr>
     </tbody>
   </table>
-  <p>Windows, macOS and Linux. One download, one program, written in Rust. The three desktop apps worked together in one team on Windows 11: <a href="https://github.com/Melow-code/InBand/blob/main/docs/testing.md">what was tested</a>.</p>
+  <p>Windows (x86_64), macOS and Linux. One download, written in Rust. The three desktop apps worked together in one team on Windows 11. On macOS, the desktop apps are untested: <a href="https://github.com/Melow-code/InBand/blob/main/docs/testing.md">what was tested</a>.</p>
 </section>
 </main>
 

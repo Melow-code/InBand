@@ -2,12 +2,15 @@
 const $ = id => document.getElementById(id);
 
 $('copy').addEventListener('click', async () => {
-  const label = document.querySelector('.copy');
+  const label = document.querySelector('.copy'), line = $('line');
   try {
-    await navigator.clipboard.writeText("curl --proto '=https' --tlsv1.2 -fsSL https://github.com/Melow-code/InBand/releases/latest/download/install.sh | sh");
-    label.textContent = 'Copied';
-  } catch { label.textContent = 'Failed'; }
-  setTimeout(() => { label.textContent = 'Copy'; }, 2000);
+    await navigator.clipboard.writeText(line.textContent);
+    label.textContent = $('copied').textContent = 'Copied';
+  } catch {
+    line.scrollIntoView({ block: 'center' });
+    getSelection().selectAllChildren(line);
+  }
+  setTimeout(() => { label.textContent = 'Copy'; $('copied').textContent = ''; }, 2000);
 });
 if (!/Windows/.test(navigator.userAgent)) $('dl').before($('copy'));
 
@@ -21,4 +24,5 @@ function sync() {
 }
 pause.hidden = false;
 pause.addEventListener('click', () => { on = !on; sync(); });
-new IntersectionObserver(([e]) => { seen = e.isIntersecting; sync(); }).observe(loop);
+loop.lastElementChild.addEventListener('error', () => { pause.hidden = true; });
+new IntersectionObserver(all => { seen = all.at(-1).isIntersecting; sync(); }).observe(loop);
