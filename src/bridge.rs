@@ -1553,7 +1553,11 @@ impl Bridge {
         last: i64,
     ) -> Result<(), BridgeError> {
         let mailbox = self.acting_mailbox(caller, mailbox_raw, "mailbox")?;
-        let last = last.max(self.woken(&mailbox)?);
+        self.set_woken(&mailbox, last)
+    }
+
+    fn set_woken(&self, mailbox: &str, last: i64) -> Result<(), BridgeError> {
+        let last = last.max(self.woken(mailbox)?);
         lock(&self.db).execute(
             "INSERT INTO settings(key, value, updated_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(key) DO UPDATE SET value = ?2, updated_at = ?3",
@@ -1922,17 +1926,17 @@ impl Bridge {
             (_, true) => return "wake-misconfigured: codex target required".to_owned(),
             (_, false) => return "wake-misconfigured: opencode target required".to_owned(),
         }
-        match self.wake_suppression(recipient, &target) {
-            Ok(Some(reason)) => return reason,
-            Ok(None) => {}
+        let suppressed = match self.wake_suppression(recipient, &target) {
+            Ok(Some(reason)) if !is_codex => return reason,
+            Ok(reason) => reason.map(|reason| format!("{reason}; it comes later")),
             Err(error) => return format!("wake-failed: {error}"),
-        }
+        };
         if is_codex {
             let generation = self.next_id.fetch_add(1, Ordering::Relaxed);
             {
                 let mut retries = lock(&self.retries);
                 if retries.contains_key(recipient) {
-                    return "wake-retry-pending".to_owned();
+                    return suppressed.unwrap_or_else(|| "wake-retry-pending".to_owned());
                 }
                 retries.insert(
                     recipient.to_owned(),
@@ -1954,7 +1958,7 @@ impl Bridge {
             {
                 state.task = Some(handle);
             }
-            return "wake-dispatched".to_owned();
+            return suppressed.unwrap_or_else(|| "wake-dispatched".to_owned());
         }
         let session_id = if is_opencode_session {
             match Self::bound_session(&lock(&self.db), recipient) {
@@ -2000,8 +2004,9 @@ impl Bridge {
 
     /// Wakes a Codex session, and tries again after each delay of the configuration.
     ///
-    /// The task stops when a wake succeeds, the mail is read, a wake must wait, or a newer task
-    /// starts.
+    /// The task stops when no mail is left that the session did not wake for, the last retry fails,
+    /// or a newer task starts. While the limits forbid a wake, it waits: the mail came after the
+    /// last wake, and nothing else would wake the session for it.
     async fn run_codex_wake(self: Arc<Self>, mailbox: String, target: WakeTarget, generation: u64) {
         let WakeTarget::Codex {
             retry_delays_seconds,
@@ -2017,15 +2022,22 @@ impl Bridge {
             if !self.retry_current(&mailbox, generation) {
                 return;
             }
-            let pending = self.unread_count(&mailbox).unwrap_or(0);
-            let suppressed = self.wake_suppression(&mailbox, &target).unwrap_or(None);
+            let Some(last) = self.codex_mail_or_finish(&mailbox, generation) else {
+                return;
+            };
             let session = codex_session::by_mailbox(&lock(&self.db), &mailbox)
                 .ok()
                 .flatten();
-            let (true, None, Some(session)) = (pending > 0, suppressed, session) else {
+            let (Some(session), Ok(suppressed)) =
+                (session, self.wake_suppression(&mailbox, &target))
+            else {
                 self.finish_retry(&mailbox, generation);
                 return;
             };
+            if suppressed.is_some() || lock(&self.listeners).waits.contains_key(&mailbox) {
+                tokio::time::sleep(WAKER_TICK).await;
+                continue;
+            }
             let input = WakeInput {
                 recipient: mailbox.clone(),
                 session_id: Some(session.session_id),
@@ -2034,18 +2046,45 @@ impl Bridge {
             };
             let result = self.wake.dispatch(&target, input).await;
             self.record_wake(&mailbox, &result);
-            if !self.retry_current(&mailbox, generation) {
-                return;
+            if result.disposition.is_success() {
+                if let Err(error) = self.set_woken(&mailbox, last) {
+                    // The next wait would wake the session for the same mail, again and again.
+                    eprintln!("inband: cannot keep the wake of {mailbox}: {error}");
+                    self.finish_retry(&mailbox, generation);
+                    return;
+                }
+                next_delay = 0;
+                continue;
             }
-            let done =
-                result.disposition.is_success() || self.unread_count(&mailbox).unwrap_or(0) == 0;
-            let Some(delay) = retry_delays_seconds.get(next_delay).filter(|_| !done) else {
+            let Some(delay) = retry_delays_seconds.get(next_delay) else {
                 self.finish_retry(&mailbox, generation);
                 return;
             };
             next_delay += 1;
             tokio::time::sleep(Duration::from_secs(u64::from(*delay))).await;
         }
+    }
+
+    /// Returns the newest message that a Codex session did not wake for, or ends its wake task.
+    /// Both happen under the lock of the tasks: a message that arrives now finds the task, or
+    /// starts a new one.
+    fn codex_mail_or_finish(&self, mailbox: &str, generation: u64) -> Option<i64> {
+        let mut retries = lock(&self.retries);
+        let last = match self.unread_after_wake(mailbox) {
+            Ok(unread) => unread.last().map(|message| message.id),
+            Err(error) => {
+                eprintln!("inband: cannot read the mail of {mailbox}: {error}");
+                None
+            }
+        };
+        if last.is_none()
+            && retries
+                .get(mailbox)
+                .is_some_and(|state| state.generation == generation)
+        {
+            retries.remove(mailbox);
+        }
+        last
     }
 
     /// Stops the Codex wake task of a mailbox whose mail is all read.

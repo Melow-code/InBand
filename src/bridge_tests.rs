@@ -1118,6 +1118,70 @@ async fn only_successful_wakes_debounce() {
     assert!(second.notify[&mailbox].starts_with("wake-debounced"));
 }
 
+/// Mail that arrives while the limits forbid a wake gets its wake later, once.
+#[tokio::test(start_paused = true)]
+async fn codex_mail_within_the_debounce_time_wakes_later() {
+    let fake = FakeWake::script(&[WakeDisposition::Queued; 5]);
+    let bridge = bridge_with(codex_wake(&[5]), Arc::clone(&fake));
+    bridge
+        .register_codex(&admin(), SESSION_A, "/a", "ready")
+        .unwrap();
+    let mailbox = codex_mailbox(SESSION_A);
+    team(&bridge, "x", "claude-a-0001", &[&mailbox]);
+    let send = |text| {
+        bridge
+            .send(&me("claude-a-0001"), "claude-a-0001", &mailbox, text)
+            .unwrap()
+    };
+    let age = |seconds| {
+        let past = iso(SystemTime::now() - Duration::from_secs(seconds));
+        lock(&bridge.db)
+            .execute("UPDATE wakes SET created_at = ?1", [past])
+            .unwrap();
+    };
+    send("one");
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    bridge.fetch_unread(&admin(), &mailbox).unwrap();
+
+    let second = send("two");
+    assert_eq!(
+        second.notify[&mailbox],
+        "wake-debounced (last wake < 30s ago); it comes later"
+    );
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(fake.calls().len(), 1, "the limit holds");
+    age(31);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(fake.calls().len(), 2);
+
+    // The mail stays unread: no wake for it again, also at the start of the daemon.
+    age(31);
+    tokio::time::sleep(Duration::from_mins(5)).await;
+    bridge.reconcile_codex_wakes().unwrap();
+    tokio::time::sleep(Duration::from_mins(5)).await;
+    assert_eq!(fake.calls().len(), 2);
+
+    // The session reads the mail before its wake: the wake is gone.
+    bridge.record_wake(&mailbox, &started());
+    send("three");
+    bridge.fetch_unread(&admin(), &mailbox).unwrap();
+    age(31);
+    tokio::time::sleep(Duration::from_mins(1)).await;
+    assert_eq!(fake.calls().len(), 2);
+
+    // The limit of an hour delays the wake too.
+    for _ in 0..20 {
+        bridge.record_wake(&mailbox, &WakeResult::failed("x"));
+    }
+    assert!(send("four").notify[&mailbox].starts_with("wake-suppressed"));
+    age(60);
+    tokio::time::sleep(Duration::from_mins(1)).await;
+    assert_eq!(fake.calls().len(), 2);
+    age(3601);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(fake.calls().len(), 3);
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_hourly_cap_is_per_mailbox() {
     let fake = FakeWake::script(&[]);
