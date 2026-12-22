@@ -166,7 +166,9 @@ messages and the mailbox; the session reads its mail with `get_messages`.
 - At most one wake in 30 s and 20 in an hour for a mailbox. Mail that stays
   unread wakes nobody again, also after a restart of the daemon. Mail that the
   session reads within 3 s, or got from `wait_for_messages` less than 60 s ago,
-  wakes nobody.
+  wakes nobody. Mail that arrives within these limits wakes the session when they
+  allow it; with OpenCode 1, the next message does. A Codex session that works when
+  its mail arrives can get more turns at its end, one for each wake.
   A wake that did not arrive comes again.
 - A wake is one turn of the model, with the cost of one turn.
 - The wait ends with the session: after `/clear`, `/solo`, the end or a crash

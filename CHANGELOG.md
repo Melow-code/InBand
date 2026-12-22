@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.2.3
+
+Fixed
+
+- A Codex session slept on mail that arrived less than 30 s after its last wake, or over
+  the limit of an hour. It now wakes when the limits allow it.
+- After a restart of the daemon, a Codex session woke again for mail that it left unread.
+- The Windows setup says to quit the agents near the clock too: the Claude and Codex
+  applications stay there when their window closes.
+
+Security
+
+- serde_json 1.0.157 closes RUSTSEC-2026-0649, 0650 and 0659, in the parser of JSON.
+
 ## 2.2.2
 
 Fixed

@@ -323,8 +323,8 @@ fn failed(language: Language, model: &Model, failure: Failure) -> Texts {
         Failure::Busy => (
             language.pick("Fermez vos agents.", "Close your agents."),
             language.pick(
-                "Un agent utilise InBand. Fermez Claude Code, Codex et OpenCode, puis réessayez.",
-                "An agent is using InBand. Close Claude Code, Codex and OpenCode, then try again.",
+                "Un agent utilise InBand. Quittez Claude Code, Codex et OpenCode, aussi dans la zone près de l’horloge, puis réessayez.",
+                "An agent is using InBand. Quit Claude Code, Codex and OpenCode, also near the clock, then try again.",
             ),
         ),
         Failure::Other => (
