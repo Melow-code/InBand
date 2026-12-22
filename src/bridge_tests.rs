@@ -1169,6 +1169,15 @@ async fn codex_mail_within_the_debounce_time_wakes_later() {
     tokio::time::sleep(Duration::from_mins(1)).await;
     assert_eq!(fake.calls().len(), 2);
 
+    // `wait_for_messages` gave the mail to the session: no wake for it within a minute.
+    bridge.record_wake(&mailbox, &started());
+    let id = send("given").message_id;
+    lock(&bridge.given).insert(mailbox.clone(), (id, tokio::time::Instant::now()));
+    age(31);
+    tokio::time::sleep(Duration::from_secs(50)).await;
+    assert_eq!(fake.calls().len(), 2);
+    bridge.fetch_unread(&admin(), &mailbox).unwrap();
+
     // The limit of an hour delays the wake too.
     for _ in 0..20 {
         bridge.record_wake(&mailbox, &WakeResult::failed("x"));
@@ -1180,6 +1189,37 @@ async fn codex_mail_within_the_debounce_time_wakes_later() {
     age(3601);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(fake.calls().len(), 3);
+
+    // The user takes the session out of its team: the mail wakes it no more.
+    send("five");
+    bridge.leave(&me(&mailbox), &mailbox).unwrap();
+    age(3601);
+    tokio::time::sleep(Duration::from_mins(5)).await;
+    bridge.reconcile_codex_wakes().unwrap();
+    tokio::time::sleep(Duration::from_mins(5)).await;
+    assert_eq!(fake.calls().len(), 3);
+}
+
+/// Mail that comes during the last retry of older mail gets its own tries.
+#[tokio::test(start_paused = true)]
+async fn new_mail_restarts_the_retries() {
+    let fake = FakeWake::script(&[WakeDisposition::Failed; 4]);
+    let bridge = bridge_with(codex_wake(&[5]), Arc::clone(&fake));
+    bridge
+        .register_codex(&admin(), SESSION_A, "/a", "ready")
+        .unwrap();
+    let mailbox = codex_mailbox(SESSION_A);
+    team(&bridge, "x", "claude-a-0001", &[&mailbox]);
+    let first = bridge
+        .send(&me("claude-a-0001"), "claude-a-0001", &mailbox, "one")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let generation = lock(&bridge.retries)[&mailbox].generation;
+    bridge
+        .send(&me("claude-a-0001"), "claude-a-0001", &mailbox, "two")
+        .unwrap();
+    assert!(!bridge.finish_failed(&mailbox, generation, first.message_id));
+    assert!(bridge.finish_failed(&mailbox, generation, first.message_id + 1));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1241,6 +1281,12 @@ async fn startup_reconciliation_wakes_only_sessions_with_unread_mail() {
     bridge
         .register_codex(&admin(), SESSION_B, "/b", "ready")
         .unwrap();
+    team(
+        &bridge,
+        "x",
+        "claude-a-0001",
+        &[&codex_mailbox(SESSION_A), &codex_mailbox(SESSION_B)],
+    );
     {
         let db = lock(&bridge.db);
         db.execute(

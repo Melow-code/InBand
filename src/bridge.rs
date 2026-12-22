@@ -1241,8 +1241,8 @@ impl Bridge {
             tx.commit()?;
             rows
         };
-        if codex_session::is_canonical_mailbox(&recipient) && self.unread_count(&recipient)? == 0 {
-            self.cancel_retry(&recipient);
+        if codex_session::is_canonical_mailbox(&recipient) {
+            self.cancel_retry_when_read(&recipient)?;
         }
         Ok(rows)
     }
@@ -2028,13 +2028,15 @@ impl Bridge {
             let session = codex_session::by_mailbox(&lock(&self.db), &mailbox)
                 .ok()
                 .flatten();
-            let (Some(session), Ok(suppressed)) =
-                (session, self.wake_suppression(&mailbox, &target))
-            else {
+            let (Some(session), Ok(suppressed), Ok(given)) = (
+                session,
+                self.wake_suppression(&mailbox, &target),
+                self.unread_not_given(&mailbox).map(|mail| mail.is_empty()),
+            ) else {
                 self.finish_retry(&mailbox, generation);
                 return;
             };
-            if suppressed.is_some() || lock(&self.listeners).waits.contains_key(&mailbox) {
+            if suppressed.is_some() || given || lock(&self.listeners).waits.contains_key(&mailbox) {
                 tokio::time::sleep(WAKER_TICK).await;
                 continue;
             }
@@ -2057,20 +2059,44 @@ impl Bridge {
                 continue;
             }
             let Some(delay) = retry_delays_seconds.get(next_delay) else {
-                self.finish_retry(&mailbox, generation);
-                return;
+                if self.finish_failed(&mailbox, generation, last) {
+                    return;
+                }
+                next_delay = 0;
+                continue;
             };
             next_delay += 1;
             tokio::time::sleep(Duration::from_secs(u64::from(*delay))).await;
         }
     }
 
-    /// Returns the newest message that a Codex session did not wake for, or ends its wake task.
+    /// Ends a wake task after its last retry, except when mail came after the message `last`.
+    fn finish_failed(&self, mailbox: &str, generation: u64, last: i64) -> bool {
+        let mut retries = lock(&self.retries);
+        let newer = self
+            .unread_after_wake(mailbox)
+            .is_ok_and(|unread| unread.last().is_some_and(|message| message.id > last));
+        if !newer
+            && retries
+                .get(mailbox)
+                .is_some_and(|state| state.generation == generation)
+        {
+            retries.remove(mailbox);
+        }
+        !newer
+    }
+
+    /// Returns the newest message that a Codex session did not wake for, or ends its wake task. A
+    /// session that left its team wakes for nothing.
     /// Both happen under the lock of the tasks: a message that arrives now finds the task, or
     /// starts a new one.
     fn codex_mail_or_finish(&self, mailbox: &str, generation: u64) -> Option<i64> {
         let mut retries = lock(&self.retries);
-        let last = match self.unread_after_wake(mailbox) {
+        let mail = self.role_of(mailbox).and_then(|role| match role {
+            Role::Solo => Ok(Vec::new()),
+            _ => self.unread_after_wake(mailbox),
+        });
+        let last = match mail {
             Ok(unread) => unread.last().map(|message| message.id),
             Err(error) => {
                 eprintln!("inband: cannot read the mail of {mailbox}: {error}");
@@ -2087,13 +2113,17 @@ impl Bridge {
         last
     }
 
-    /// Stops the Codex wake task of a mailbox whose mail is all read.
-    fn cancel_retry(&self, mailbox: &str) {
-        if let Some(state) = lock(&self.retries).remove(mailbox)
+    /// Stops the Codex wake task of a mailbox whose mail is all read. The count comes under the
+    /// lock of the tasks: a message that arrives now keeps the task, or starts a new one.
+    fn cancel_retry_when_read(&self, mailbox: &str) -> Result<(), BridgeError> {
+        let mut retries = lock(&self.retries);
+        if self.unread_count(mailbox)? == 0
+            && let Some(state) = retries.remove(mailbox)
             && let Some(task) = state.task
         {
             task.abort();
         }
+        Ok(())
     }
 
     /// Adds a wake attempt to the database and to the log.
