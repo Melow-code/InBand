@@ -6,6 +6,10 @@ wakes.
 
 ## On a real computer, with real models
 
+- **2.2.3, Windows 11 Pro:** the silent update from 2.2.2, then the Claude and
+  Codex desktop apps in one team after a restart of both. A task sent 20 s after a
+  wake waited for the limit of 30 s, then Codex woke, answered, and the answer woke
+  the resumed Claude session.
 - **2.2.2, Windows 11 Pro:** the update from 2.2.1 in the setup window. The
   Claude and Codex desktop apps in one team: the lead woke when Codex joined,
   Codex woke for its task and answered, and the answer woke the lead.
