@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>InBand: Claude Code, Codex and OpenCode in one team</title>
+<meta name="description" content="Claude Code, Codex and OpenCode sessions on your computer send each other tasks and results. An idle session wakes up when its mail arrives. Free and open source.">
+<link rel="canonical" href="https://melow-code.github.io/InBand/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Claude Code, Codex and OpenCode in one team">
+<meta property="og:description" content="Your agents send each other tasks and results. An idle one wakes up when its mail arrives.">
+<meta property="og:url" content="https://melow-code.github.io/InBand/">
+<meta property="og:image" content="https://melow-code.github.io/InBand/social.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#D92873">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preload" href="RedHatDisplay.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#install">Skip to install</a>
+<header class="hero">
+  <nav aria-label="Main">
+    <a class="logo" href="./">InBand</a>
+    <a href="#start">Start a team</a>
+    <a href="#when">When to use it</a>
+    <a href="https://github.com/Melow-code/InBand">GitHub</a>
+  </nav>
+  <div class="pitch">
+    <h1>Claude Code, Codex and OpenCode in one team.</h1>
+    <p>The sessions you have open send each other tasks and results. An idle one wakes up when its mail arrives.</p>
+    <div class="get" id="install">
+      <a class="btn" id="dl" href="https://github.com/Melow-code/InBand/releases/latest/download/InBand-Setup.exe">Download for Windows</a>
+      <button class="cmd" id="copy" type="button"><span>Linux, macOS</span><code>curl … install.sh | sh</code><span class="copy">Copy</span></button><span id="copied" role="status" class="sr"></span>
+    </div>
+    <p class="meta">Free, MIT license</p>
+  </div>
+  <div class="set">
+    <video id="loop" muted loop playsinline preload="none" aria-label="Claude Code sends a message to Codex and to OpenCode. Both wake up, work and answer.">
+      <source src="loop-phone.mp4" type="video/mp4" media="(max-width:760px)"><source src="loop.mp4" type="video/mp4">
+    </video>
+    <button id="pause" type="button" aria-label="Pause the animation" hidden><i></i></button>
+  </div>
+</header>
+
+<main>
+<section class="film">
+  <h2>28 seconds, with sound</h2>
+  <video controls aria-label="The film of InBand: a cursor moves one cable between three agents, faster and faster. Then InBand plugs them together, and they finish a task." playsinline preload="none" poster="poster.jpg" width="1920" height="1080">
+    <source src="inband.mp4" type="video/mp4">
+  </video>
+</section>
+
+<section id="start" class="start">
+  <h2>Start a team</h2>
+  <div class="sh"><p>Install on Linux and macOS:</p><pre tabindex="0"><code id="line">curl --proto '=https' --tlsv1.2 -fsSL https://github.com/Melow-code/InBand/releases/latest/download/install.sh | sh</code></pre></div>
+  <ol>
+    <li><img src="step-1.jpg" width="1120" height="630" alt="" loading="lazy"><h3>Pick the lead</h3><p>In Claude Code or OpenCode. Codex takes <code>$lead demo</code>, after a first message.</p><pre><code>/lead demo</code></pre></li>
+    <li><img src="step-2.jpg" width="1120" height="630" alt="" loading="lazy"><h3>Add workers</h3><p>In each other session. Codex takes <code>$join demo</code>.</p><pre><code>/join demo</code></pre></li>
+    <li><img src="step-3.jpg" width="1120" height="630" alt="" loading="lazy"><h3>Ask the lead</h3><p>Workers wake up, do the task and answer.</p><pre><code>Ask the worker of my team to write
+the tests, then review them.</code></pre></li>
+  </ol>
+</section>
+
+<section id="when" class="when">
+  <h2>When to use it</h2>
+  <dl>
+    <div><dt>All your sessions are Claude Code</dt><dd>Claude Code has messages between sessions built in. Use them.</dd></div>
+    <div><dt>Claude Code asks Codex for one review</dt><dd>OpenAI's <a href="https://github.com/openai/codex-plugin-cc">Codex plugin for Claude Code</a> does this well.</dd></div>
+    <div class="yes"><dt>Claude Code, Codex or OpenCode open side by side, handing work to each other</dt><dd>Use InBand. You keep every session on screen, watch it, and type in it when you want.</dd></div>
+  </dl>
+</section>
+
+<section class="facts">
+  <h2>What stops a loop</h2>
+  <p>Every wake is one turn of the model, on your plan. InBand caps them for each session.</p>
+  <div class="nums"><p><b>1</b> wake in 30 seconds</p><p><b>20</b> wakes in an hour</p></div>
+  <p>Workers write to their lead only. You choose who is in the team.</p>
+</section>
+
+<section class="works">
+  <h2>Terminal or desktop app</h2>
+  <table>
+    <thead><tr><th scope="col">Agent</th><th scope="col">Terminal</th><th scope="col">Desktop app</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Claude Code</th><td>Yes</td><td>Claude app</td></tr>
+      <tr><th scope="row">Codex</th><td>Yes</td><td>Codex app</td></tr>
+      <tr><th scope="row">OpenCode</th><td>Yes</td><td>OpenCode Desktop</td></tr>
+    </tbody>
+  </table>
+  <p>Windows (x86_64), macOS and Linux. One download, written in Rust. The three desktop apps worked together in one team on Windows 11. On macOS, the desktop apps are untested: <a href="https://github.com/Melow-code/InBand/blob/main/docs/testing.md">what was tested</a>.</p>
+</section>
+</main>
+
+<footer>
+  <p class="big">Put them in a team.</p>
+  <p><a class="btn" href="#install">Install InBand</a></p>
+  <p class="links"><a href="https://github.com/Melow-code/InBand">Source</a> <a href="https://github.com/Melow-code/InBand/blob/main/docs/reference.md">Reference</a> <a href="https://github.com/Melow-code/InBand/blob/main/docs/reference.md#security">Security model</a> <a href="https://github.com/Melow-code/InBand/issues">Issues</a></p>
+</footer>
+<script src="app.js" defer></script>
+</body>
+</html>

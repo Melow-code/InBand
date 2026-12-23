@@ -6,6 +6,18 @@ wakes.
 
 ## On a real computer, with real models
 
+- **2.2.3, Windows 11 Pro:** the silent update from 2.2.2, then the Claude and
+  Codex desktop apps in one team after a restart of both. A task sent 20 s after a
+  wake waited for the limit of 30 s, then Codex woke, answered, and the answer woke
+  the resumed Claude session.
+- **2.2.2, Windows 11 Pro:** the update from 2.2.1 in the setup window. The
+  Claude and Codex desktop apps in one team: the lead woke when Codex joined,
+  Codex woke for its task and answered, and the answer woke the lead.
+- **2.2.2, Windows 11 Pro, no models:** the uninstall in the setup window. With
+  an agent open, it asks to close the agents, then continues. It leaves the mail
+  and removes the program, the `Path` entry and the lines in the settings of the
+  agents. The silent switches: `/VERYSILENT` installs, uninstalls and installs
+  again, with exit code 0 each time.
 - **2.2.1, Windows 11 Pro:** one team of three desktop apps: Claude (Claude
   Code), Codex from the Microsoft Store and OpenCode Desktop. The lead sent
   tasks, each worker woke for its mail and answered, and the mailbox database
@@ -35,9 +47,7 @@ wakes.
 ## Still untested
 
 - The desktop apps on macOS, and any real Mac.
-- 2.2.2 with the desktop apps.
-- The uninstall in the Windows setup window, and the silent switches of the
-  setup.
+- 2.2.2 with OpenCode Desktop.
 - A login after a restart, with a real systemd or launchd session.
 - A Windows account without administrator rights, SmartScreen and antivirus
   programs, and Windows ARM64.
